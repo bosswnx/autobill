@@ -109,7 +109,7 @@ export function LoginScreen({
               className={INPUT}
             />
           </label>
-          {error ? <p className="text-sm text-expense">{error}</p> : null}
+          {error ? <p role="alert" className="text-sm text-expense">{error}</p> : null}
           <button
             type="submit"
             disabled={busy}
@@ -129,7 +129,10 @@ export function LoginScreen({
             setBusy(true)
             void complete(pending.url, pending.connected, choice)
               .then(() => setPending(null))
-              .catch((err) => setError(describeSyncError(err)))
+              .catch((err) => {
+                setPending(null)
+                setError(describeSyncError(err))
+              })
               .finally(() => setBusy(false))
           }}
           onClose={() => {

@@ -2,7 +2,8 @@ import type { SyncMeta } from '../db/database'
 import { db } from '../db/database'
 
 export async function getSession(): Promise<SyncMeta | undefined> {
-  return db.meta.get('sync')
+  const row = await db.meta.get('sync')
+  return row?.key === 'sync' ? row : undefined
 }
 
 export async function isConnected(): Promise<boolean> {

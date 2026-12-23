@@ -11,7 +11,3 @@ apps/server/data
 *.sqlite-wal
 .env
 .DS_Store
-apps/web/android
-apps/web/ios
-apps/web/src-tauri/target
-apps/web/src-tauri/gen

@@ -1,27 +1,32 @@
 import { randomUUID } from 'node:crypto'
 import type {
   Book,
-  Category,
   Change,
   EntityType,
   Entry,
   EntryType,
+  LegacyCategory,
+  LegacyEntry,
   Subscription,
   SubscriptionCadence,
   SubscriptionTime,
   Syncable,
   Tag,
-  TagKind,
+  TagFilter,
 } from '@autobill/shared'
-import { TAG_COLOR_PALETTE } from '@autobill/shared'
+import { expandLinkedTags, projectLedger, TAG_COLOR_PALETTE } from '@autobill/shared'
 import { applyEntity, cloudBookId, getEntityRow, insertChange, listEntityRows, withTxn } from '../db.ts'
+import { dateBounds, isoFrom } from './dates.ts'
+export { isoFrom } from './dates.ts'
 import { nextOccurrenceOf, resolveCadence } from './schedule.ts'
 import {
   buildPeriodStats,
   inMonth,
+  matchesLedgerFilter,
   monthKey,
   savingsCents,
   yearKey,
+  type LedgerFilter,
   type PeriodStats,
   type StatsMode,
 } from './stats.ts'
@@ -29,6 +34,7 @@ import {
 export type Agent = {
   spaceId: string
   deviceKey: string
+  credentialKey?: string
 }
 
 const DEFAULT_BOOK_NAME = '日常'
@@ -36,16 +42,9 @@ const DEFAULT_BOOK_NAME = '日常'
 export type EntryView = Entry & {
   amountYuan: number
   tagNames: string[]
-  categoryPath: string | null
 }
 
 export type TagView = Tag & { entryCount: number }
-
-export type CategoryView = Category & {
-  entryCount: number
-  path: string
-  depth: number
-}
 
 export type SubscriptionView = Subscription & {
   amountYuan: number
@@ -53,16 +52,7 @@ export type SubscriptionView = Subscription & {
   nextRunAt: string | null
 }
 
-export type LedgerInfo = {
-  book: Book & { openingBalanceYuan: number }
-  currency: string
-  openingBalanceCents: number
-  savingsCents: number
-  savingsYuan: number
-  counts: { entries: number; categories: number; tags: number; subscriptions: number }
-  serverTime: string
-  timeZone: string
-}
+export type LedgerInfo = ReturnType<typeof ledgerInfo>
 
 export function nowIso(): string {
   return new Date().toISOString()
@@ -113,98 +103,63 @@ export function ensureBook(agent: Agent): Book {
   return write(agent, 'book', created, created.id)
 }
 
-export function aliveTags(agent: Agent): Tag[] {
-  return alive(payloads<Tag>(agent.spaceId, 'tag'))
-}
-
-export function aliveCategories(agent: Agent): Category[] {
-  return alive(payloads<Category>(agent.spaceId, 'category'))
-}
-
-export function aliveEntries(agent: Agent, bookId?: string): Entry[] {
-  const book = bookId ?? ensureBook(agent).id
-  return alive(payloads<Entry>(agent.spaceId, 'entry')).filter((entry) => entry.bookId === book)
-}
-
-export function aliveSubscriptions(agent: Agent, bookId?: string): Subscription[] {
-  const book = bookId ?? ensureBook(agent).id
-  return alive(payloads<Subscription>(agent.spaceId, 'subscription')).filter(
-    (sub) => sub.bookId === book,
+// Read old and new snapshots through the same projection as the Web client.
+// Keep tombstones until after projection so deleted legacy tags stay deleted.
+function ledger(
+  agent: Agent,
+  bookId = getBook(agent)?.id ?? '',
+  rows = payloads<LegacyEntry>(agent.spaceId, 'entry'),
+) {
+  const { tags, entries, resolveTagIds } = projectLedger(
+    payloads<Tag>(agent.spaceId, 'tag').filter((tag) => tag.bookId === bookId),
+    payloads<LegacyCategory>(agent.spaceId, 'category').filter((row) => row.bookId === bookId),
+    rows.filter((entry) => entry.bookId === bookId),
   )
+  return { bookId, tags: alive(tags), entries: alive(entries), resolveTagIds }
 }
 
-export function tagUsage(agent: Agent): Map<string, number> {
+type LedgerSnapshot = ReturnType<typeof ledger>
+
+// Creating a single entry or editing a subscription only needs tag metadata.
+function tagSnapshot(agent: Agent, bookId = getBook(agent)?.id ?? ''): LedgerSnapshot {
+  return ledger(agent, bookId, [])
+}
+
+function subscriptions(agent: Agent, { bookId, resolveTagIds }: LedgerSnapshot): Subscription[] {
+  return alive(payloads<Subscription>(agent.spaceId, 'subscription'))
+    .filter((sub) => sub.bookId === bookId)
+    .map((sub) => ({ ...sub, tagIds: resolveTagIds(sub.tagIds ?? [], bookId) }))
+}
+
+function tagUsage(entries: Entry[]): Map<string, number> {
   const usage = new Map<string, number>()
-  for (const entry of aliveEntries(agent)) {
+  for (const entry of entries) {
     for (const tagId of entry.tagIds) usage.set(tagId, (usage.get(tagId) ?? 0) + 1)
   }
   return usage
 }
 
-export function tagView(tag: Tag, usage: Map<string, number>): TagView {
+export function listTags(agent: Agent, query = '', includeArchived = false): TagView[] {
+  const { tags, entries } = ledger(agent)
+  const usage = tagUsage(entries)
+  const needle = query.trim().toLowerCase()
+  return tags
+    .filter((tag) => (includeArchived || !tag.archived) && tag.name.toLowerCase().includes(needle))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((tag) => tagView(tag, usage))
+}
+
+function tagView(tag: Tag, usage: Map<string, number>): TagView {
   return { ...tag, entryCount: usage.get(tag.id) ?? 0 }
 }
 
-export function categoryPathOf(
-  categories: Category[],
-  id: string | null | undefined,
-): string | null {
-  if (!id) return null
-  const byId = new Map(categories.map((category) => [category.id, category]))
-  const leaf = byId.get(id)
-  if (!leaf) return null
-  const parent = leaf.parentId ? byId.get(leaf.parentId) : undefined
-  return parent ? `${parent.name}-${leaf.name}` : leaf.name
-}
-
-export function categoryUsage(agent: Agent): Map<string, number> {
-  const usage = new Map<string, number>()
-  for (const entry of aliveEntries(agent)) {
-    if (!entry.categoryId) continue
-    usage.set(entry.categoryId, (usage.get(entry.categoryId) ?? 0) + 1)
-  }
-  return usage
-}
-
-export function entryView(entry: Entry, tags: Tag[], categories: Category[]): EntryView {
+function entryView(entry: Entry, tags: Tag[]): EntryView {
   const names = new Map(tags.map((tag) => [tag.id, tag.name]))
   return {
     ...entry,
     amountYuan: entry.amountCents / 100,
     tagNames: entry.tagIds.map((id) => names.get(id) ?? id),
-    categoryPath: categoryPathOf(categories, entry.categoryId),
   }
-}
-
-export function listCategories(agent: Agent, kind?: TagKind): CategoryView[] {
-  const categories = aliveCategories(agent).filter(
-    (category) => kind === undefined || category.kind === kind,
-  )
-  const usage = categoryUsage(agent)
-  const roots = categories
-    .filter((category) => category.parentId === null)
-    .sort((a, b) => a.name.localeCompare(b.name, 'zh'))
-  const rows: CategoryView[] = []
-  for (const root of roots) {
-    rows.push({
-      ...root,
-      entryCount: usage.get(root.id) ?? 0,
-      path: root.name,
-      depth: 0,
-    })
-    const children = categories
-      .filter((category) => category.parentId === root.id)
-      .sort((a, b) => a.name.localeCompare(b.name, 'zh'))
-    for (const child of children) {
-      rows.push({
-        ...child,
-        entryCount: usage.get(child.id) ?? 0,
-        path: `${root.name}-${child.name}`,
-        depth: 1,
-      })
-    }
-  }
-  return rows
 }
 
 export function subscriptionView(sub: Subscription, tags: Tag[], now = new Date()): SubscriptionView {
@@ -218,147 +173,148 @@ export function subscriptionView(sub: Subscription, tags: Tag[], now = new Date(
   }
 }
 
-export function ledgerInfo(agent: Agent): LedgerInfo {
-  const book = ensureBook(agent)
-  const entries = aliveEntries(agent, book.id)
-  const tags = aliveTags(agent)
-  const subscriptions = aliveSubscriptions(agent, book.id)
-  const savings = savingsCents(book.openingBalanceCents ?? 0, entries)
+function sameCurrency(entry: Entry, book: Pick<Book, 'currency'>) {
+  return !entry.currency || entry.currency.toUpperCase() === book.currency.toUpperCase()
+}
+
+export function ledgerInfo(agent: Agent) {
+  const book = getBook(agent)
+  if (!book)
+    return {
+      book: null,
+      currency: 'CNY',
+      openingBalanceCents: 0,
+      openingBalanceYuan: 0,
+      savingsCents: 0,
+      savingsYuan: 0,
+      excludedCurrencyCount: 0,
+      counts: { entries: 0, tags: 0, subscriptions: 0 },
+      serverTime: nowIso(),
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    }
+  const snapshot = ledger(agent, book.id)
+  const { tags, entries } = snapshot
+  const local = entries.filter((entry) => sameCurrency(entry, book))
+  const savings = savingsCents(book.openingBalanceCents ?? 0, local)
   return {
     book: { ...book, openingBalanceYuan: (book.openingBalanceCents ?? 0) / 100 },
     currency: book.currency,
     openingBalanceCents: book.openingBalanceCents ?? 0,
+    excludedCurrencyCount: entries.length - local.length,
     savingsCents: savings,
     savingsYuan: savings / 100,
     counts: {
       entries: entries.length,
-      categories: aliveCategories(agent).length,
       tags: tags.length,
-      subscriptions: subscriptions.length,
+      subscriptions: subscriptions(agent, snapshot).length,
     },
     serverTime: nowIso(),
     timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
   }
 }
 
-export type EntryFilter = {
+export type EntryFilter = LedgerFilter & {
   month?: string
   from?: string
   to?: string
   type?: EntryType
-  categoryId?: string
-  tagIds?: string[]
-  query?: string
   limit?: number
   offset?: number
 }
 
+function validateFilter(filter: TagFilter, tags: Tag[]): void {
+  const known = new Set(tags.map((tag) => tag.id))
+  const included = [...(filter.tagIds ?? []), ...(filter.requireTagIds ?? [])]
+  for (const id of [...included, ...(filter.excludeTagIds ?? [])]) {
+    if (!known.has(id)) throw new Error(`tag not found: ${id}`)
+  }
+  if (filter.untagged && included.length) {
+    throw new Error('untagged cannot be combined with required tags')
+  }
+}
+
 export function listEntries(agent: Agent, filter: EntryFilter): EntryView[] {
-  const book = ensureBook(agent)
-  const tags = aliveTags(agent)
-  const categories = aliveCategories(agent)
-  const scope = filter.categoryId
-    ? new Set([
-        filter.categoryId,
-        ...categories
-          .filter((category) => category.parentId === filter.categoryId)
-          .map((category) => category.id),
-      ])
-    : null
+  const { tags, entries } = ledger(agent)
+  validateFilter(filter, tags)
   const limit = Math.min(Math.max(filter.limit ?? 100, 1), 500)
   const offset = Math.max(filter.offset ?? 0, 0)
-  const needle = filter.query?.trim().toLowerCase() ?? ''
-  const fromMs = filter.from ? startOfDayMs(filter.from) : null
-  const toMs = filter.to ? endOfDayMs(filter.to) : null
-  const tagFilter = filter.tagIds ?? []
+  if (filter.month !== undefined && !isValidPeriod('month', filter.month)) throw new Error('invalid month')
+  const { start, until } = dateBounds(filter.from, filter.to)
 
-  return aliveEntries(agent, book.id)
+  return entries
     .filter((entry) => {
       if (filter.month && !inMonth(entry.occurredAt, filter.month)) return false
       if (filter.type && entry.type !== filter.type) return false
-      if (scope && !(entry.categoryId && scope.has(entry.categoryId))) return false
-      if (tagFilter.length > 0 && !tagFilter.every((id) => entry.tagIds.includes(id))) return false
-      if (needle && !entry.note.toLowerCase().includes(needle)) return false
+      if (!matchesLedgerFilter(entry, filter)) return false
       const at = new Date(entry.occurredAt).getTime()
-      if (fromMs !== null && at < fromMs) return false
-      if (toMs !== null && at > toMs) return false
-      return true
+      return at >= start && at < until
     })
-    .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt))
+    .sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt))
     .slice(offset, offset + limit)
-    .map((entry) => entryView(entry, tags, categories))
+    .map((entry) => entryView(entry, tags))
 }
 
 export function getEntry(agent: Agent, id: string): EntryView {
-  const entry = aliveEntries(agent).find((row) => row.id === id)
+  const { tags, entries } = ledger(agent)
+  const entry = entries.find((row) => row.id === id)
   if (!entry) throw new Error(`entry not found: ${id}`)
-  return entryView(entry, aliveTags(agent), aliveCategories(agent))
+  return entryView(entry, tags)
 }
 
-export function getTag(agent: Agent, id: string): Tag {
-  const tag = aliveTags(agent).find((row) => row.id === id)
+function getTag(tags: Tag[], id: string): Tag {
+  const tag = tags.find((row) => row.id === id)
   if (!tag) throw new Error(`tag not found: ${id}`)
   return tag
 }
 
-export function getSubscription(agent: Agent, id: string): Subscription {
-  const sub = aliveSubscriptions(agent).find((row) => row.id === id)
+function getSubscription(agent: Agent, id: string, snapshot: LedgerSnapshot): Subscription {
+  const sub = subscriptions(agent, snapshot).find((row) => row.id === id)
   if (!sub) throw new Error(`subscription not found: ${id}`)
   return sub
 }
 
 export function listSubscriptions(agent: Agent, includeDisabled = true): SubscriptionView[] {
-  const book = ensureBook(agent)
-  const tags = aliveTags(agent)
+  const snapshot = tagSnapshot(agent)
   const now = new Date()
-  return aliveSubscriptions(agent, book.id)
+  return subscriptions(agent, snapshot)
     .filter((sub) => includeDisabled || sub.enabled)
     .sort((a, b) => {
       if (a.enabled !== b.enabled) return a.enabled ? -1 : 1
       return a.createdAt.localeCompare(b.createdAt)
     })
-    .map((sub) => subscriptionView(sub, tags, now))
+    .map((sub) => subscriptionView(sub, snapshot.tags, now))
 }
 
-export function stats(
-  agent: Agent,
-  mode: StatsMode,
-  period: string,
-  focus?: { expenseTagIds?: string[]; incomeTagIds?: string[] },
-): PeriodStats & { mode: StatsMode; period: string; currency: string; savingsCents: number } {
-  const book = ensureBook(agent)
-  const entries = aliveEntries(agent, book.id)
-  const tags = aliveTags(agent)
-  const categories = aliveCategories(agent)
-  const known = new Set(tags.map((tag) => tag.id))
-  const sanitize = (ids?: string[]) => (ids ?? []).filter((id) => known.has(id))
-  const result = buildPeriodStats(
+export function stats(agent: Agent, mode: StatsMode, period: string, filter: LedgerFilter = {}) {
+  const book = getBook(agent) ?? { id: '', currency: 'CNY', openingBalanceCents: 0 }
+  const { entries, tags } = ledger(agent, book.id)
+  validateFilter(filter, tags)
+  const local = entries.filter((entry) => sameCurrency(entry, book))
+  const result: PeriodStats = buildPeriodStats(
     mode,
     period,
-    entries,
+    local,
     tags,
-    categories,
     book.openingBalanceCents ?? 0,
-    {
-      expenseTagIds: sanitize(focus?.expenseTagIds),
-      incomeTagIds: sanitize(focus?.incomeTagIds),
-    },
+    filter,
   )
   return {
     ...result,
     mode,
     period,
     currency: book.currency,
-    savingsCents: savingsCents(book.openingBalanceCents ?? 0, entries),
+    timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    excludedCurrencyCount: entries.length - local.length,
+    savingsCents: savingsCents(book.openingBalanceCents ?? 0, local),
   }
 }
 
-export function defaultPeriod(mode: StatsMode): string {
+export function defaultPeriod(mode: Exclude<StatsMode, 'range'>): string {
   return mode === 'month' ? monthKey() : yearKey()
 }
 
-export function isValidPeriod(mode: StatsMode, period: string): boolean {
-  return mode === 'month' ? /^\d{4}-\d{2}$/.test(period) : /^\d{4}$/.test(period)
+export function isValidPeriod(mode: Exclude<StatsMode, 'range'>, period: string): boolean {
+  return mode === 'month' ? /^[1-9]\d{3}-(0[1-9]|1[0-2])$/.test(period) : /^[1-9]\d{3}$/.test(period)
 }
 
 /* ------------------------------------------------------------------ */
@@ -368,10 +324,14 @@ export function isValidPeriod(mode: StatsMode, period: string): boolean {
 function write<T extends Syncable>(agent: Agent, entity: EntityType, body: T, bookId: string): T {
   const current = getEntityRow(body.id)
   const now = nowIso()
-  const rev = (current?.rev ?? 0) + 1
+  if (current && (current.space_id !== agent.spaceId || current.entity !== entity)) {
+    throw new Error('conflicting entity id')
+  }
+  const rev = Math.max(current?.rev ?? 0, body.rev) + 1
   // Never move updatedAt backwards: a device clock ahead of the server must not
   // make this write lose the last-write-wins comparison on every device.
-  const updatedAt = current && current.updated_at > now ? current.updated_at : now
+  const latest = current?.updated_at ?? body.updatedAt
+  const updatedAt = latest > now ? latest : now
   const payload = { ...body, rev, updatedAt } as T
   const change: Change = {
     id: randomUUID(),
@@ -391,279 +351,176 @@ function write<T extends Syncable>(agent: Agent, entity: EntityType, body: T, bo
   return stored ? (JSON.parse(stored.payload) as T) : payload
 }
 
-export function createTag(
-  agent: Agent,
-  input: { name: string; kind?: TagKind; color?: string; icon?: string | null },
-): TagView {
+type TagPatch = {
+  name?: string
+  color?: string
+  icon?: string | null
+  linkedTagIds?: string[]
+  archived?: boolean
+}
+
+function checkedLinks(tags: Tag[], links: string[], current?: Tag): string[] {
+  const ids = [...new Set(links)]
+  for (const id of ids) {
+    if (id === current?.id) throw new Error('a tag cannot link to itself')
+    if (getTag(tags, id).archived && !current?.linkedTagIds?.includes(id)) {
+      throw new Error(`tag "${id}" is archived`)
+    }
+  }
+  return ids
+}
+
+function namedTag(tags: Tag[], name: string): Tag | undefined {
+  const matches = tags.filter((tag) => tag.name.toLowerCase() === name.toLowerCase())
+  if (matches.length > 1) throw new Error(`ambiguous tag "${name}". Use ids from list_tags.`)
+  return matches[0]
+}
+
+export function createTag(agent: Agent, input: Omit<TagPatch, 'archived'> & { name: string }): TagView {
   const book = ensureBook(agent)
   const name = input.name.trim()
   if (!name) throw new Error('tag name is required')
-  const kind: TagKind = input.kind === 'income' ? 'income' : 'expense'
-  const existing = aliveTags(agent).find((tag) => tag.name === name && tag.kind === kind)
-  if (existing) return tagView(existing, tagUsage(agent))
+  const { tags, entries } = ledger(agent, book.id)
+  const existing = namedTag(tags, name)
+  if (existing?.archived) throw new Error(`tag "${name}" is archived. Restore it with update_tag.`)
+  if (existing) return tagView(existing, tagUsage(entries))
 
-  const used = new Set(aliveTags(agent).map((tag) => tag.color))
+  const used = new Set(tags.map((tag) => tag.color))
   const color =
-    input.color?.trim() ||
-    TAG_COLOR_PALETTE.find((item) => !used.has(item)) ||
-    TAG_COLOR_PALETTE[0]
+    input.color?.trim() || TAG_COLOR_PALETTE.find((item) => !used.has(item)) || TAG_COLOR_PALETTE[0]
   const now = nowIso()
   const tag: Tag = {
     id: randomUUID(),
     bookId: book.id,
-    kind,
     name,
     color,
     icon: input.icon ?? null,
+    linkedTagIds: checkedLinks(tags, input.linkedTagIds ?? []),
     rev: 0,
     createdAt: now,
     updatedAt: now,
     deletedAt: null,
   }
-  const saved = write(agent, 'tag', tag, book.id)
-  return tagView(saved, tagUsage(agent))
+  return tagView(write(agent, 'tag', tag, book.id), tagUsage(entries))
 }
 
-export function updateTag(
-  agent: Agent,
-  id: string,
-  patch: { name?: string; color?: string; icon?: string | null },
-): TagView {
-  const current = getTag(agent, id)
+export function updateTag(agent: Agent, id: string, patch: TagPatch): TagView {
+  const { tags, entries } = ledger(agent)
+  const current = getTag(tags, id)
   const name = patch.name === undefined ? current.name : patch.name.trim()
   if (!name) throw new Error('tag name is required')
+  if (
+    name !== current.name &&
+    tags.some((tag) => tag.id !== id && tag.name.toLowerCase() === name.toLowerCase())
+  ) {
+    throw new Error('tag name already exists. Use merge_tag to combine tags.')
+  }
   const next: Tag = {
     ...current,
     name,
     color: patch.color?.trim() || current.color,
     icon: patch.icon === undefined ? current.icon : patch.icon,
+    archived: patch.archived ?? current.archived,
+    linkedTagIds:
+      patch.linkedTagIds === undefined
+        ? current.linkedTagIds
+        : checkedLinks(tags, patch.linkedTagIds, current),
   }
-  return tagView(write(agent, 'tag', next, current.bookId), tagUsage(agent))
+  return tagView(write(agent, 'tag', next, current.bookId), tagUsage(entries))
 }
 
-export function deleteTag(
-  agent: Agent,
-  id: string,
-  options: { withEntries?: boolean } = {},
-): { deletedTagId: string; deletedEntryIds: string[] } {
-  const current = getTag(agent, id)
-  const now = nowIso()
-  const deleted = write(
-    agent,
-    'tag',
-    { ...current, deletedAt: now },
-    current.bookId,
-  )
-  const deletedEntryIds: string[] = []
-  if (options.withEntries) {
-    for (const entry of aliveEntries(agent, current.bookId)) {
-      if (!entry.tagIds.includes(id)) continue
-      write(agent, 'entry', { ...entry, deletedAt: now }, entry.bookId)
-      deletedEntryIds.push(entry.id)
+// Each affected row gets its own change in one transaction, including when
+// the source exists only as a projected legacy tag.
+function replaceTag(agent: Agent, sourceId: string, targetId?: string) {
+  return withTxn(() => {
+    const snapshot = ledger(agent)
+    const { tags, entries } = snapshot
+    const source = getTag(tags, sourceId)
+    const target = targetId === undefined ? undefined : getTag(tags, targetId)
+    if (target?.id === sourceId) throw new Error('source and target must be distinct')
+    if (target?.archived) throw new Error('restore the target tag before merging')
+    const live = new Set(tags.map((tag) => tag.id))
+    const replace = (ids: string[]) => [
+      ...new Set(ids.flatMap((id) => (id !== sourceId ? [id] : target ? [target.id] : []))),
+    ]
+
+    let entryCount = 0
+    let subscriptionCount = 0
+    for (const entry of entries) {
+      if (!entry.tagIds.includes(sourceId)) continue
+      write(agent, 'entry', { ...entry, tagIds: replace(entry.tagIds) }, source.bookId)
+      entryCount++
     }
-  }
-  return { deletedTagId: deleted.id, deletedEntryIds }
-}
-
-export function getCategory(agent: Agent, id: string): Category {
-  const category = aliveCategories(agent).find((row) => row.id === id)
-  if (!category) throw new Error(`category not found: ${id}`)
-  return category
-}
-
-function categoryView(
-  agent: Agent,
-  category: Category,
-  categories: Category[] = aliveCategories(agent),
-): CategoryView {
-  const parent = category.parentId
-    ? categories.find((item) => item.id === category.parentId)
-    : undefined
-  return {
-    ...category,
-    // Children inherit the root's color and icon.
-    color: parent ? parent.color : category.color,
-    icon: parent ? parent.icon : category.icon,
-    entryCount: categoryUsage(agent).get(category.id) ?? 0,
-    path: parent ? `${parent.name}-${category.name}` : category.name,
-    depth: category.parentId ? 1 : 0,
-  }
-}
-
-export function createCategory(
-  agent: Agent,
-  input: { name: string; kind?: TagKind; parentId?: string | null; color?: string; icon?: string | null },
-): CategoryView {
-  const book = ensureBook(agent)
-  const kind: TagKind = input.kind === 'income' ? 'income' : 'expense'
-  const name = input.name.trim()
-  if (!name) throw new Error('category name is required')
-  const parentId = input.parentId ?? null
-  const categories = aliveCategories(agent)
-
-  if (parentId) {
-    const parent = categories.find((category) => category.id === parentId)
-    if (!parent) throw new Error(`parent category not found: ${parentId}`)
-    if (parent.parentId) throw new Error('categories support only two levels')
-    if (parent.kind !== kind) throw new Error(`parent category "${parent.name}" is ${parent.kind}, not ${kind}`)
-  }
-
-  const existing = categories.find(
-    (category) =>
-      category.parentId === parentId && category.kind === kind && category.name === name,
-  )
-  if (existing) return categoryView(agent, existing, categories)
-
-  const parent = parentId ? categories.find((category) => category.id === parentId) : undefined
-  const used = new Set(categories.map((category) => category.color))
-  const color = parent
-    ? parent.color
-    : input.color?.trim() ||
-      TAG_COLOR_PALETTE.find((item) => !used.has(item)) ||
-      TAG_COLOR_PALETTE[0]
-  const now = nowIso()
-  const category: Category = {
-    id: randomUUID(),
-    bookId: book.id,
-    kind,
-    name,
-    parentId,
-    color,
-    icon: parent ? parent.icon ?? null : input.icon ?? null,
-    rev: 0,
-    createdAt: now,
-    updatedAt: now,
-    deletedAt: null,
-  }
-  const saved = write(agent, 'category', category, book.id)
-  return categoryView(agent, saved, [...categories, saved])
-}
-
-export function updateCategory(
-  agent: Agent,
-  id: string,
-  patch: { name?: string; color?: string; icon?: string | null },
-): CategoryView {
-  const current = getCategory(agent, id)
-  const name = patch.name === undefined ? current.name : patch.name.trim()
-  if (!name) throw new Error('category name is required')
-  const isChild = Boolean(current.parentId)
-  const next: Category = {
-    ...current,
-    name,
-    color: isChild ? current.color : patch.color?.trim() || current.color,
-    icon: isChild ? current.icon : patch.icon === undefined ? current.icon : patch.icon,
-  }
-  return categoryView(agent, write(agent, 'category', next, current.bookId))
-}
-
-export function deleteCategory(
-  agent: Agent,
-  id: string,
-  options: { withEntries?: boolean } = {},
-): { deletedCategoryIds: string[]; deletedEntryIds: string[]; uncategorizedEntryIds: string[] } {
-  const current = getCategory(agent, id)
-  const children = aliveCategories(agent).filter((category) => category.parentId === id)
-  const now = nowIso()
-  const deletedCategoryIds: string[] = []
-  for (const category of [current, ...children]) {
-    const deleted = write(agent, 'category', { ...category, deletedAt: now }, category.bookId)
-    deletedCategoryIds.push(deleted.id)
-  }
-
-  const ids = new Set(deletedCategoryIds)
-  const deletedEntryIds: string[] = []
-  const uncategorizedEntryIds: string[] = []
-  for (const entry of aliveEntries(agent, current.bookId)) {
-    if (!entry.categoryId || !ids.has(entry.categoryId)) continue
-    if (options.withEntries) {
-      write(agent, 'entry', { ...entry, deletedAt: now }, entry.bookId)
-      deletedEntryIds.push(entry.id)
-    } else {
-      write(agent, 'entry', { ...entry, categoryId: null }, entry.bookId)
-      uncategorizedEntryIds.push(entry.id)
+    for (const sub of subscriptions(agent, snapshot)) {
+      if (!sub.tagIds.includes(sourceId)) continue
+      write(agent, 'subscription', { ...sub, tagIds: replace(sub.tagIds) }, source.bookId)
+      subscriptionCount++
     }
-  }
-  return { deletedCategoryIds, deletedEntryIds, uncategorizedEntryIds }
+    for (const tag of tags) {
+      if (tag.id === sourceId) continue
+      const links = tag.linkedTagIds ?? []
+      const inherited = tag.id === target?.id ? (source.linkedTagIds ?? []) : []
+      if (!links.includes(sourceId) && !inherited.length) continue
+      const linkedTagIds = replace([...links, ...inherited]).filter((id) => id !== tag.id && live.has(id))
+      write(agent, 'tag', { ...tag, linkedTagIds }, source.bookId)
+    }
+    write(agent, 'tag', { ...source, deletedAt: nowIso(), mergedIntoId: targetId }, source.bookId)
+    return { deletedTagId: sourceId, targetId, entryCount, subscriptionCount }
+  })
 }
 
-function resolveCategory(
-  agent: Agent,
-  type: 'expense' | 'income',
-  input: { categoryId?: string | null; categoryPath?: string },
-): string | null {
-  const categories = aliveCategories(agent)
+export function mergeTag(agent: Agent, sourceId: string, targetId: string) {
+  return replaceTag(agent, sourceId, targetId)
+}
 
-  if (input.categoryId !== undefined) {
-    if (input.categoryId === null) return null
-    const category = categories.find((item) => item.id === input.categoryId)
-    if (!category) {
-      throw new Error(`category not found: ${input.categoryId}; create it first with create_category`)
-    }
-    if (category.kind !== type) {
-      throw new Error(`category "${category.name}" is a ${category.kind} category, not ${type}`)
-    }
-    return category.id
-  }
-
-  if (input.categoryPath) {
-    const parts = input.categoryPath
-      .split(/[\/-]/)
-      .map((part) => part.trim())
-      .filter(Boolean)
-    const root = categories.find(
-      (category) => category.parentId === null && category.kind === type && category.name === parts[0],
-    )
-    if (!root) {
-      throw new Error(
-        `category "${input.categoryPath}" does not exist; create it first with create_category`,
-      )
-    }
-    if (parts.length === 1) return root.id
-    const child = categories.find(
-      (category) => category.parentId === root.id && category.name === parts[1],
-    )
-    if (!child) {
-      throw new Error(
-        `category "${input.categoryPath}" does not exist; create it first with create_category`,
-      )
-    }
-    return child.id
-  }
-
-  return null
+export function deleteTag(agent: Agent, id: string) {
+  return replaceTag(agent, id)
 }
 
 export type EntryInput = {
   type?: EntryType
+  entryKind?: Entry['entryKind']
   amountCents?: number
   amountYuan?: number | string
   currency?: string
-  categoryId?: string | null
-  categoryPath?: string
   tagIds?: string[]
   tagNames?: string[]
+  applyLinkedTags?: boolean
   note?: string
   remark?: string
   occurredAt?: string
+}
+
+function bookCurrency(book: Book, value?: string) {
+  if (value !== undefined && value.trim().toUpperCase() !== book.currency.toUpperCase()) {
+    throw new Error(
+      'currency must equal ' + book.currency + '. Ask for the actual amount in the book currency.',
+    )
+  }
+  return book.currency
+}
+
+function entryKind(type: EntryType, kind: Entry['entryKind']) {
+  if (kind === 'reimbursement' && type !== 'income') throw new Error('reimbursement requires type income')
+  return kind ?? 'regular'
 }
 
 export function createEntry(agent: Agent, input: EntryInput): EntryView {
   const book = ensureBook(agent)
   const type = entryType(input.type)
   const amountCents = amountCentsFrom(input, 'amount')
-  const categoryId = resolveCategory(agent, type, input)
-  const tagIds = resolveTags(agent, type, input)
+  const { tags } = tagSnapshot(agent, book.id)
+  const tagIds = resolveTags(tags, input)
   const now = nowIso()
   const entry: Entry = {
     id: randomUUID(),
     bookId: book.id,
     type,
+    entryKind: entryKind(type, input.entryKind),
     amountCents,
-    currency: input.currency?.trim() || book.currency,
+    currency: bookCurrency(book, input.currency),
     accountId: '',
     toAccountId: null,
-    categoryId,
     tagIds,
     note: (input.note ?? '').trim(),
     remark: (input.remark ?? '').trim(),
@@ -673,45 +530,39 @@ export function createEntry(agent: Agent, input: EntryInput): EntryView {
     updatedAt: now,
     deletedAt: null,
   }
-  return entryView(write(agent, 'entry', entry, book.id), aliveTags(agent), aliveCategories(agent))
+  return entryView(write(agent, 'entry', entry, book.id), tags)
 }
 
 export function updateEntry(agent: Agent, id: string, patch: EntryInput): EntryView {
   const book = ensureBook(agent)
-  const current = aliveEntries(agent, book.id).find((entry) => entry.id === id)
+  const { tags, entries } = ledger(agent, book.id)
+  const current = entries.find((entry) => entry.id === id)
   if (!current) throw new Error(`entry not found: ${id}`)
   const type = patch.type === undefined ? current.type : entryType(patch.type)
   const tagIds =
     patch.tagIds !== undefined || patch.tagNames !== undefined
-      ? resolveTags(agent, tagKindOf(type), patch)
-      : current.tagIds.filter((tagId) => {
-          const tag = aliveTags(agent).find((row) => row.id === tagId)
-          return !tag || tag.kind === tagKindOf(type)
-        })
-  const categoryId =
-    patch.categoryId !== undefined || patch.categoryPath !== undefined
-      ? resolveCategory(agent, tagKindOf(type), patch)
-      : current.categoryId ?? null
+      ? resolveTags(tags, patch, current.tagIds)
+      : current.tagIds
   const next: Entry = {
     ...current,
     type,
-    categoryId,
+    entryKind: entryKind(type, patch.entryKind ?? (type === current.type ? current.entryKind : 'regular')),
     amountCents:
       patch.amountCents === undefined && patch.amountYuan === undefined
         ? current.amountCents
         : amountCentsFrom(patch, 'amount'),
-    currency: patch.currency?.trim() || current.currency,
+    currency: bookCurrency(book, patch.currency ?? current.currency),
     tagIds,
     note: patch.note === undefined ? current.note : patch.note.trim(),
-    remark: patch.remark === undefined ? current.remark ?? '' : patch.remark.trim(),
+    remark: patch.remark === undefined ? (current.remark ?? '') : patch.remark.trim(),
     occurredAt: patch.occurredAt === undefined ? current.occurredAt : isoFrom(patch.occurredAt),
   }
-  return entryView(write(agent, 'entry', next, book.id), aliveTags(agent), aliveCategories(agent))
+  return entryView(write(agent, 'entry', next, book.id), tags)
 }
 
 export function deleteEntry(agent: Agent, id: string): { deletedEntryId: string } {
   const book = ensureBook(agent)
-  const current = aliveEntries(agent, book.id).find((entry) => entry.id === id)
+  const current = ledger(agent, book.id).entries.find((entry) => entry.id === id)
   if (!current) throw new Error(`entry not found: ${id}`)
   const deleted = write(agent, 'entry', { ...current, deletedAt: nowIso() }, book.id)
   return { deletedEntryId: deleted.id }
@@ -719,8 +570,11 @@ export function deleteEntry(agent: Agent, id: string): { deletedEntryId: string 
 
 export function setSavings(agent: Agent, cents: number): Book & { openingBalanceYuan: number } {
   const book = ensureBook(agent)
-  const entries = aliveEntries(agent, book.id)
-  const net = savingsCents(0, entries)
+  const { entries } = ledger(agent, book.id)
+  const net = savingsCents(
+    0,
+    entries.filter((entry) => sameCurrency(entry, book)),
+  )
   const next: Book = { ...book, openingBalanceCents: cents - net }
   const saved = write(agent, 'book', next, book.id)
   return { ...saved, openingBalanceYuan: saved.openingBalanceCents / 100 }
@@ -743,6 +597,7 @@ export type SubscriptionInput = {
   currency?: string
   tagIds?: string[]
   tagNames?: string[]
+  applyLinkedTags?: boolean
   note?: string
   times?: SubscriptionTimeInput[]
   enabled?: boolean
@@ -754,6 +609,7 @@ export function createSubscription(agent: Agent, input: SubscriptionInput): Subs
   if (!input.times || input.times.length === 0) {
     throw new Error('at least one time is required')
   }
+  const { tags } = tagSnapshot(agent, book.id)
   const recurrence = clampTimes(input.times)
   const now = nowIso()
   const subscription: Subscription = {
@@ -761,8 +617,8 @@ export function createSubscription(agent: Agent, input: SubscriptionInput): Subs
     bookId: book.id,
     type,
     amountCents: amountCentsFrom(input, 'amount'),
-    currency: input.currency?.trim() || book.currency,
-    tagIds: resolveTags(agent, type, input),
+    currency: bookCurrency(book, input.currency),
+    tagIds: resolveTags(tags, input),
     note: (input.note ?? '').trim(),
     ...recurrence,
     enabled: input.enabled ?? true,
@@ -772,22 +628,17 @@ export function createSubscription(agent: Agent, input: SubscriptionInput): Subs
     updatedAt: now,
     deletedAt: null,
   }
-  return subscriptionView(write(agent, 'subscription', subscription, book.id), aliveTags(agent))
+  return subscriptionView(write(agent, 'subscription', subscription, book.id), tags)
 }
 
-export function updateSubscription(
-  agent: Agent,
-  id: string,
-  patch: SubscriptionInput,
-): SubscriptionView {
+export function updateSubscription(agent: Agent, id: string, patch: SubscriptionInput): SubscriptionView {
   const book = ensureBook(agent)
-  const current = getSubscription(agent, id)
+  const snapshot = tagSnapshot(agent, book.id)
+  const { tags } = snapshot
+  const current = getSubscription(agent, id, snapshot)
   const type = patch.type ?? current.type
   const mergedTimes = patch.times ?? current.times
-  const recurrence = clampTimes(
-    mergedTimes?.length ? mergedTimes : timesFallback(current),
-    current.cadence,
-  )
+  const recurrence = clampTimes(mergedTimes?.length ? mergedTimes : timesFallback(current), current.cadence)
   const enabled = patch.enabled ?? current.enabled
   const next: Subscription = {
     ...current,
@@ -796,27 +647,22 @@ export function updateSubscription(
       patch.amountCents === undefined && patch.amountYuan === undefined
         ? current.amountCents
         : amountCentsFrom(patch, 'amount'),
-    currency: patch.currency?.trim() || current.currency,
+    currency: bookCurrency(book, patch.currency ?? current.currency),
     tagIds:
       patch.tagIds !== undefined || patch.tagNames !== undefined
-        ? resolveTags(agent, type, patch)
+        ? resolveTags(tags, patch, current.tagIds)
         : current.tagIds,
     note: patch.note === undefined ? current.note : patch.note.trim(),
     ...recurrence,
     enabled,
     startsAt: enabled && !current.enabled ? nowIso() : current.startsAt,
   }
-  return subscriptionView(write(agent, 'subscription', next, book.id), aliveTags(agent))
+  return subscriptionView(write(agent, 'subscription', next, book.id), tags)
 }
 
 export function deleteSubscription(agent: Agent, id: string): { deletedSubscriptionId: string } {
-  const current = getSubscription(agent, id)
-  const deleted = write(
-    agent,
-    'subscription',
-    { ...current, deletedAt: nowIso() },
-    current.bookId,
-  )
+  const current = getSubscription(agent, id, tagSnapshot(agent))
+  const deleted = write(agent, 'subscription', { ...current, deletedAt: nowIso() }, current.bookId)
   return { deletedSubscriptionId: deleted.id }
 }
 
@@ -831,9 +677,7 @@ export function amountCentsFrom(
   return centsFrom(input, label, false)
 }
 
-export function signedCentsFrom(
-  input: { savingsCents?: number; savingsYuan?: number | string },
-): number {
+export function signedCentsFrom(input: { savingsCents?: number; savingsYuan?: number | string }): number {
   return centsFrom(input, 'savings', true)
 }
 
@@ -853,43 +697,11 @@ function centsFrom(
   const value = hasCents ? Number(raw[centsKey]) : Number(raw[yuanKey]) * 100
   if (!Number.isFinite(value)) throw new Error(`${label} is not a number`)
   const cents = Math.round(value)
+  if (!Number.isSafeInteger(cents) || (hasCents ? value !== cents : Number(raw[yuanKey]) !== cents / 100)) {
+    throw new Error('amount must be exact to one cent')
+  }
   if (!allowNegative && cents < 0) throw new Error(`${label} must not be negative`)
   return cents
-}
-
-export function isoFrom(input?: string): string {
-  if (input === undefined || input === '') return nowIso()
-  const trimmed = input.trim()
-  const naive = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(trimmed)
-  if (naive) {
-    const [, year, month, day, hour, minute, second] = naive
-    return new Date(
-      Number(year),
-      Number(month) - 1,
-      Number(day),
-      Number(hour),
-      Number(minute),
-      Number(second ?? 0),
-    ).toISOString()
-  }
-  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed)
-  if (dateOnly) {
-    const [, year, month, day] = dateOnly
-    return new Date(Number(year), Number(month) - 1, Number(day)).toISOString()
-  }
-  const ms = Date.parse(trimmed)
-  if (!Number.isFinite(ms)) throw new Error(`invalid time: ${input}`)
-  return new Date(ms).toISOString()
-}
-
-function startOfDayMs(value: string): number {
-  const [year, month, day] = value.split('-').map(Number)
-  return new Date(year, month - 1, day, 0, 0, 0, 0).getTime()
-}
-
-function endOfDayMs(value: string): number {
-  const [year, month, day] = value.split('-').map(Number)
-  return new Date(year, month - 1, day, 23, 59, 59, 999).getTime()
 }
 
 function entryType(value?: EntryType): 'expense' | 'income' {
@@ -897,36 +709,30 @@ function entryType(value?: EntryType): 'expense' | 'income' {
   return value === 'income' ? 'income' : 'expense'
 }
 
-function tagKindOf(type: EntryType): TagKind {
-  return type === 'income' ? 'income' : 'expense'
-}
-
 function resolveTags(
-  agent: Agent,
-  type: 'expense' | 'income',
-  selector: { tagIds?: string[]; tagNames?: string[] },
+  tags: Tag[],
+  selector: { tagIds?: string[]; tagNames?: string[]; applyLinkedTags?: boolean },
+  current: string[] = [],
 ): string[] {
-  const tags = aliveTags(agent)
-  const byId = new Map(tags.map((tag) => [tag.id, tag]))
   const ids = new Set<string>()
-
-  for (const id of selector.tagIds ?? []) {
-    const tag = byId.get(id)
-    if (!tag) throw new Error(`tag not found: ${id}; create it first with create_tag`)
-    if (tag.kind !== type) throw new Error(`tag "${tag.name}" is a ${tag.kind} tag, not ${type}`)
-    ids.add(id)
+  function add(tag: Tag) {
+    if (tag.archived && !current.includes(tag.id)) {
+      throw new Error(`tag "${tag.name}" is archived. Restore it with update_tag.`)
+    }
+    ids.add(tag.id)
   }
-
+  for (const id of selector.tagIds ?? []) add(getTag(tags, id))
   for (const raw of selector.tagNames ?? []) {
     const name = raw.trim()
-    if (!name) continue
-    const found = tags.find((tag) => tag.name === name && tag.kind === type)
-    if (!found) {
-      throw new Error(
-        `tag "${name}" does not exist; create it first with create_tag (kind: ${type})`,
-      )
-    }
-    ids.add(found.id)
+    const found = namedTag(tags, name)
+    if (!found) throw new Error(`tag "${name}" does not exist. Create it first with create_tag.`)
+    add(found)
+  }
+  // Match Web selection behavior. Editing another field must not restore a
+  // suggestion the user previously removed from an existing selection.
+  if (selector.applyLinkedTags !== false) {
+    const added = [...ids].filter((id) => !current.includes(id))
+    for (const linked of expandLinkedTags(added, tags)) ids.add(linked)
   }
   return [...ids]
 }

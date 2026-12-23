@@ -30,7 +30,7 @@ export function YearPager({ year, onChange }: Props) {
     <div className="flex shrink-0 items-center gap-1">
       <button
         type="button"
-        className="flex size-7 items-center justify-center rounded text-lg text-muted transition-colors duration-150 hover:bg-hover"
+        className="flex h-9 w-8 items-center justify-center rounded text-lg text-muted transition-colors duration-150 hover:bg-hover"
         onClick={() => onChange(shiftYear(year, -1))}
         aria-label={t.pickers.prevYear}
       >
@@ -51,16 +51,16 @@ export function YearPager({ year, onChange }: Props) {
       </button>
       <button
         type="button"
-        className="flex size-7 items-center justify-center rounded text-lg text-muted transition-colors duration-150 hover:bg-hover"
+        className="flex h-9 w-8 items-center justify-center rounded text-lg text-muted transition-colors duration-150 hover:bg-hover"
         onClick={() => onChange(shiftYear(year, 1))}
         aria-label={t.pickers.nextYear}
       >
         ›
       </button>
       {open && (
-        <Overlay captureBack={false} onClose={() => setOpen(false)} className="overlay-pad items-center">
+        <Overlay onClose={() => setOpen(false)} className="overlay-pad items-center">
           {(close) => (
-            <div className="anim-panel w-full max-w-sm rounded-xl border border-line bg-page p-5">
+            <div data-overlay-scroll className="anim-panel max-h-full overflow-y-auto w-full max-w-sm rounded-xl border border-line bg-page p-5">
               <h2 className="text-lg font-semibold">{t.pickers.yearTitle}</h2>
               <div className="mt-4 mb-2 flex items-center justify-between">
                 <button

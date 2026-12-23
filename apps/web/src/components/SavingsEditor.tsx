@@ -1,22 +1,29 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { setSavings } from '../db/mutations'
 import { useI18n } from '../i18n'
 import { centsToYuanInput, yuanToCents } from '../lib/money'
 
-export function SavingsSection({ bookId, savings }: { bookId: string; savings: number }) {
+export function SavingsSection({
+  bookId,
+  savings,
+  currency = 'CNY',
+  excludedCurrencyCount = 0,
+}: {
+  bookId: string
+  savings: number
+  currency?: string
+  excludedCurrencyCount?: number
+}) {
   const { t } = useI18n()
-  const [value, setValue] = useState(centsToYuanInput(savings))
+  const [draft, setValue] = useState<string | null>(null)
+  const value = draft ?? centsToYuanInput(savings)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
 
-  useEffect(() => {
-    setValue(centsToYuanInput(savings))
-  }, [savings])
-
   async function submit() {
     const cents = yuanToCents(value)
-    if (cents === null) {
+    if (cents === null || !Number.isSafeInteger(cents)) {
       setError(t.savings.amountRequired)
       setSaved(false)
       return
@@ -25,7 +32,10 @@ export function SavingsSection({ bookId, savings }: { bookId: string; savings: n
     setError('')
     try {
       await setSavings(bookId, cents)
+      setValue(null)
       setSaved(true)
+    } catch {
+      setError(t.common.failed)
     } finally {
       setSaving(false)
     }
@@ -34,9 +44,18 @@ export function SavingsSection({ bookId, savings }: { bookId: string; savings: n
   return (
     <section className="flex flex-col gap-4">
       <h2 className="text-sm font-medium text-muted">{t.savings.title}</h2>
+      {excludedCurrencyCount > 0 && (
+        <p className="text-xs leading-relaxed text-muted">
+          {t.ledger.excludedCurrency(excludedCurrencyCount, currency)}
+        </p>
+      )}
       <div className="flex items-center gap-2">
         <span className="text-sm text-faint">¥</span>
         <input
+          aria-label={t.savings.title}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && !saving) void submit()
+          }}
           inputMode="decimal"
           value={value}
           onChange={(event) => {

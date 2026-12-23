@@ -13,14 +13,24 @@ export function centsToYuanInput(cents: number): string {
   return `${sign}${(abs / 100).toFixed(2)}`
 }
 
-export function formatYuan(cents: number, opts?: { sign?: 'auto' | 'never' | 'always' }): string {
+// Older records without an explicit currency were entered in the book currency.
+export function sameCurrency(currency: string | undefined, bookCurrency: string): boolean {
+  return !currency || currency.toUpperCase() === bookCurrency.toUpperCase()
+}
+
+export function currencyLabel(currency?: string): string {
+  const code = currency?.toUpperCase() || 'CNY'
+  return code === 'CNY' ? '¥' : code
+}
+
+export function formatYuan(
+  cents: number,
+  opts?: { sign?: 'auto' | 'never' | 'always'; currency?: string },
+): string {
   const signMode = opts?.sign ?? 'auto'
-  const negative = cents < 0
-  const formatted = formatYuanDigits(Math.abs(cents))
-  if (signMode === 'never') return `¥${formatted}`
-  if (negative) return `-¥${formatted}`
-  if (signMode === 'always') return `+¥${formatted}`
-  return `¥${formatted}`
+  const symbol = currencyLabel(opts?.currency)
+  const sign = signMode === 'never' ? '' : cents < 0 ? '-' : signMode === 'always' ? '+' : ''
+  return sign + symbol + (symbol === '¥' ? '' : ' ') + formatYuanDigits(Math.abs(cents))
 }
 
 function formatYuanDigits(cents: number): string {

@@ -1,8 +1,24 @@
-import type { Category, Entry, Tag } from '@autobill/shared'
+import { calendarDay, dateBounds } from './dates.ts'
+import { isReimbursement, matchesTagFilter, type Entry, type Tag, type TagFilter } from '@autobill/shared'
 
 /** Mirrors apps/web/src/lib/stats.ts, without locale-dependent labels. */
 
-export type StatsMode = 'month' | 'year'
+export type StatsMode = 'month' | 'year' | 'range'
+
+export type LedgerFilter = TagFilter & {
+  query?: string
+  entryKind?: Entry['entryKind']
+  includeSeries?: boolean
+}
+
+export function matchesLedgerFilter(entry: Entry, filter: LedgerFilter): boolean {
+  if (filter.entryKind && filter.entryKind !== (entry.entryKind ?? 'regular')) return false
+  const needle = filter.query?.trim().toLowerCase()
+  if (needle && ![entry.note, entry.remark].some((text) => text?.toLowerCase().includes(needle))) {
+    return false
+  }
+  return matchesTagFilter(entry, filter)
+}
 
 export type SeriesPoint = {
   key: string
@@ -10,62 +26,31 @@ export type SeriesPoint = {
   cents: number
 }
 
-export type TagAmount = {
-  tagId: string
-  name: string
-  kind: 'expense' | 'income'
-  cents: number
-  share: number
-}
-
-export type TagSlice = {
-  items: TagAmount[]
-  totalCents: number
-  remainderCents: number
-  focused: boolean
-}
-
-export type CategoryAmount = {
-  categoryId: string
-  name: string
-  path: string
-  cents: number
-  share: number
-}
-
-export type CategoryGroup = {
-  categoryId: string
-  name: string
-  cents: number
-  share: number
-  children: CategoryAmount[]
-}
-
-export type CategoryBreakdown = {
-  groups: CategoryGroup[]
-  uncategorizedCents: number
-  totalCents: number
-}
-
-export type PeriodStats = {
+type Totals = {
+  count: number
   expenseCents: number
   incomeCents: number
+  reimbursementCents: number
+  netExpenseCents: number
   netCents: number
-  count: number
+}
+
+type TagTotals = Totals & {
+  tagId: string
+  name: string
+  expenseShare: number
+  incomeShare: number
+}
+
+export type PeriodStats = Totals & {
   avgExpenseCents: number
   avgIncomeCents: number
   expenseSeries: SeriesPoint[]
   incomeSeries: SeriesPoint[]
+  reimbursementSeries: SeriesPoint[]
   assetSeries: SeriesPoint[]
-  expenseCategories: CategoryBreakdown
-  incomeCategories: CategoryBreakdown
-  expenseTags: TagSlice
-  incomeTags: TagSlice
-}
-
-export type StatsFocus = {
-  expenseTagIds?: string[]
-  incomeTagIds?: string[]
+  tags: TagTotals[]
+  untagged: Totals
 }
 
 export function buildPeriodStats(
@@ -73,36 +58,87 @@ export function buildPeriodStats(
   period: string,
   entries: Entry[],
   tags: Tag[],
-  categories: Category[],
   openingBalanceCents: number,
-  options?: StatsFocus & { now?: Date },
+  filter: LedgerFilter = {},
+  now = new Date(),
 ): PeriodStats {
-  const now = options?.now ?? new Date()
-  const expenseFocus = options?.expenseTagIds ?? []
-  const incomeFocus = options?.incomeTagIds ?? []
-  const periodEntries = entries.filter((entry) => inPeriod(entry, mode, period))
-  let expense = 0
-  let income = 0
+  const [from, to] = period.split('..')
+  const bounds = mode === 'range' ? dateBounds(from, to) : undefined
+  const periodEntries = entries.filter(
+    (entry) =>
+      !entry.deletedAt &&
+      entry.type !== 'transfer' &&
+      (bounds
+        ? Date.parse(entry.occurredAt) >= bounds.start && Date.parse(entry.occurredAt) < bounds.until
+        : inPeriod(entry, mode, period)) &&
+      matchesLedgerFilter(entry, filter),
+  )
+  const total = emptyTotals()
+  const untagged = emptyTotals()
+  const byId = new Map(tags.map((tag) => [tag.id, tag]))
+  const amounts = new Map<string, Totals>()
   for (const entry of periodEntries) {
-    if (entry.type === 'expense') expense += entry.amountCents
-    if (entry.type === 'income') income += entry.amountCents
+    // The ledger counts a transaction once. Each matching tag covers the
+    // full amount and the resulting shares need not add up to 100%.
+    add(total, entry)
+    if (!entry.tagIds.length) add(untagged, entry)
+    for (const id of new Set(entry.tagIds)) {
+      const row = amounts.get(id) ?? emptyTotals()
+      add(row, entry)
+      amounts.set(id, row)
+    }
   }
+  const breakdown = [...amounts]
+    .map(([tagId, row]) => ({
+      ...row,
+      tagId,
+      name: byId.get(tagId)?.name ?? tagId,
+      expenseShare: percentage(row.expenseCents, total.expenseCents),
+      incomeShare: percentage(row.incomeCents, total.incomeCents),
+    }))
+    .sort(
+      (a, b) =>
+        b.expenseCents +
+          b.incomeCents +
+          b.reimbursementCents -
+          (a.expenseCents + a.incomeCents + a.reimbursementCents) || a.name.localeCompare(b.name),
+    )
 
-  const divisor = mode === 'month' ? daysInMonth(period) : elapsedMonthsInYear(period, now)
-  const buckets = mode === 'month' ? monthBuckets(period) : yearBuckets(period)
+  const divisor =
+    mode === 'range'
+      ? (Date.parse(to) - Date.parse(from)) / 86_400_000 + 1
+      : mode === 'month'
+        ? daysInMonth(period)
+        : elapsedMonthsInYear(period, now)
+  const buckets =
+    filter.includeSeries === false
+      ? []
+      : mode === 'range'
+        ? rangeBuckets(from, divisor)
+        : mode === 'month'
+          ? monthBuckets(period)
+          : yearBuckets(period)
   const expenseByKey = new Map<string, number>()
   const incomeByKey = new Map<string, number>()
+  const reimbursementByKey = new Map<string, number>()
   for (const entry of periodEntries) {
-    const key = mode === 'month' ? dayKey(entry.occurredAt) : monthKeyOf(entry.occurredAt)
+    const key = mode !== 'year' ? dayKey(entry.occurredAt) : monthKeyOf(entry.occurredAt)
     if (entry.type === 'expense') {
       expenseByKey.set(key, (expenseByKey.get(key) ?? 0) + entry.amountCents)
     }
     if (entry.type === 'income') {
-      incomeByKey.set(key, (incomeByKey.get(key) ?? 0) + entry.amountCents)
+      const totals = isReimbursement(entry) ? reimbursementByKey : incomeByKey
+      totals.set(key, (totals.get(key) ?? 0) + entry.amountCents)
     }
   }
 
-  const sorted = [...entries].sort((a, b) => a.occurredAt.localeCompare(b.occurredAt))
+  // Savings always represent the entire ledger, independent of the tag filter.
+  const sorted =
+    buckets.length === 0
+      ? []
+      : entries
+          .filter((entry) => !entry.deletedAt)
+          .sort((a, b) => Date.parse(a.occurredAt) - Date.parse(b.occurredAt))
   let running = openingBalanceCents
   let cursor = 0
   const assetSeries: SeriesPoint[] = []
@@ -115,12 +151,9 @@ export function buildPeriodStats(
   }
 
   return {
-    expenseCents: expense,
-    incomeCents: income,
-    netCents: income - expense,
-    count: periodEntries.length,
-    avgExpenseCents: divisor ? Math.round(expense / divisor) : 0,
-    avgIncomeCents: divisor ? Math.round(income / divisor) : 0,
+    ...total,
+    avgExpenseCents: divisor ? Math.round(total.expenseCents / divisor) : 0,
+    avgIncomeCents: divisor ? Math.round(total.incomeCents / divisor) : 0,
     expenseSeries: buckets.map((item) => ({
       key: item.key,
       label: item.label,
@@ -131,17 +164,37 @@ export function buildPeriodStats(
       label: item.label,
       cents: incomeByKey.get(item.key) ?? 0,
     })),
+    reimbursementSeries: buckets.map((item) => ({
+      key: item.key,
+      label: item.label,
+      cents: reimbursementByKey.get(item.key) ?? 0,
+    })),
     assetSeries,
-    expenseCategories: buildCategoryBreakdown(periodEntries, categories, 'expense'),
-    incomeCategories: buildCategoryBreakdown(periodEntries, categories, 'income'),
-    expenseTags: buildTagSlice(periodEntries, tags, 'expense', expenseFocus),
-    incomeTags: buildTagSlice(periodEntries, tags, 'income', incomeFocus),
+    tags: breakdown,
+    untagged,
   }
+}
+
+function emptyTotals(): Totals {
+  return { count: 0, expenseCents: 0, incomeCents: 0, reimbursementCents: 0, netExpenseCents: 0, netCents: 0 }
+}
+
+function add(totals: Totals, entry: Entry): void {
+  totals.count++
+  if (entry.type === 'expense') totals.expenseCents += entry.amountCents
+  if (isReimbursement(entry)) totals.reimbursementCents += entry.amountCents
+  else if (entry.type === 'income') totals.incomeCents += entry.amountCents
+  totals.netExpenseCents = totals.expenseCents - totals.reimbursementCents
+  totals.netCents = totals.incomeCents - totals.netExpenseCents
+}
+
+function percentage(amount: number, total: number): number {
+  return total > 0 ? Math.round((amount / total) * 1000) / 10 : 0
 }
 
 export function savingsCents(openingBalanceCents: number, entries: Entry[]): number {
   let net = 0
-  for (const entry of entries) net += signedAmount(entry)
+  for (const entry of entries) if (!entry.deletedAt) net += signedAmount(entry)
   return openingBalanceCents + net
 }
 
@@ -151,104 +204,6 @@ export function monthKey(date = new Date()): string {
 
 export function yearKey(date = new Date()): string {
   return String(date.getFullYear())
-}
-
-function buildTagSlice(
-  entries: Entry[],
-  tags: Tag[],
-  kind: 'expense' | 'income',
-  focusIds: string[],
-): TagSlice {
-  const tagMap = new Map(tags.map((tag) => [tag.id, tag]))
-  const focusSet = new Set(focusIds)
-  const scoped = entries.filter(
-    (entry) => entry.type === kind && focusIds.every((id) => entry.tagIds.includes(id)),
-  )
-  const totalCents = scoped.reduce((sum, entry) => sum + entry.amountCents, 0)
-  const amounts = new Map<string, number>()
-  let remainderCents = 0
-  for (const entry of scoped) {
-    const others: string[] = []
-    for (const tagId of entry.tagIds) {
-      if (focusSet.has(tagId)) continue
-      const tag = tagMap.get(tagId)
-      if (!tag || tag.kind !== kind) continue
-      others.push(tagId)
-    }
-    if (focusIds.length > 0 && others.length === 0) remainderCents += entry.amountCents
-    for (const tagId of others) {
-      amounts.set(tagId, (amounts.get(tagId) ?? 0) + entry.amountCents)
-    }
-  }
-  const items = [...amounts.entries()]
-    .map(([tagId, cents]) => ({
-      tagId,
-      name: tagMap.get(tagId)?.name ?? tagId,
-      kind,
-      cents,
-      share: totalCents > 0 ? Math.round((cents / totalCents) * 1000) / 10 : 0,
-    }))
-    .sort((a, b) => b.cents - a.cents || a.name.localeCompare(b.name))
-  return { items, totalCents, remainderCents, focused: focusIds.length > 0 }
-}
-
-function buildCategoryBreakdown(
-  periodEntries: Entry[],
-  categories: Category[],
-  kind: 'expense' | 'income',
-): CategoryBreakdown {
-  const scoped = periodEntries.filter((entry) => entry.type === kind)
-  const totalCents = scoped.reduce((sum, entry) => sum + entry.amountCents, 0)
-  const byId = new Map(
-    categories.filter((category) => category.kind === kind).map((category) => [category.id, category]),
-  )
-  const rootAmounts = new Map<string, number>()
-  const childAmounts = new Map<string, number>()
-  let uncategorizedCents = 0
-
-  for (const entry of scoped) {
-    const category = entry.categoryId ? byId.get(entry.categoryId) : undefined
-    if (!category) {
-      uncategorizedCents += entry.amountCents
-      continue
-    }
-    if (category.parentId) {
-      childAmounts.set(category.id, (childAmounts.get(category.id) ?? 0) + entry.amountCents)
-      rootAmounts.set(category.parentId, (rootAmounts.get(category.parentId) ?? 0) + entry.amountCents)
-    } else {
-      rootAmounts.set(category.id, (rootAmounts.get(category.id) ?? 0) + entry.amountCents)
-    }
-  }
-
-  const share = (cents: number) =>
-    totalCents > 0 ? Math.round((cents / totalCents) * 1000) / 10 : 0
-  const groups = categories
-    .filter((category) => category.kind === kind && category.parentId === null)
-    .map((category) => {
-      const cents = rootAmounts.get(category.id) ?? 0
-      const children = categories
-        .filter((child) => child.parentId === category.id)
-        .map((child) => ({
-          categoryId: child.id,
-          name: child.name,
-          path: `${category.name} / ${child.name}`,
-          cents: childAmounts.get(child.id) ?? 0,
-          share: share(childAmounts.get(child.id) ?? 0),
-        }))
-        .filter((child) => child.cents > 0)
-        .sort((a, b) => b.cents - a.cents || a.name.localeCompare(b.name))
-      return {
-        categoryId: category.id,
-        name: category.name,
-        cents,
-        share: share(cents),
-        children,
-      }
-    })
-    .filter((group) => group.cents > 0)
-    .sort((a, b) => b.cents - a.cents || a.name.localeCompare(b.name))
-
-  return { groups, uncategorizedCents, totalCents }
 }
 
 function signedAmount(entry: Entry): number {
@@ -320,5 +275,15 @@ function yearBuckets(year: string): { key: string; label: string; endMs: number 
       label: String(month),
       endMs: endOfMonthMs(value, month),
     }
+  })
+}
+
+function rangeBuckets(from: string, days: number) {
+  if (days > 3660) throw new Error('For more than 3660 days set includeSeries to false')
+  const cursor = calendarDay(from)
+  return Array.from({ length: days }, () => {
+    const key = dayKey(cursor.toISOString())
+    cursor.setDate(cursor.getDate() + 1)
+    return { key, label: key, endMs: cursor.getTime() - 1 }
   })
 }

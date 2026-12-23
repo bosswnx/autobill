@@ -18,13 +18,7 @@ type Drag = {
 export function useChartScrub(count: number) {
   const [index, setIndex] = useState<number | null>(null)
   const areaRef = useRef<HTMLDivElement>(null)
-  const countRef = useRef(count)
-  countRef.current = count
   const drag = useRef<Drag | null>(null)
-
-  useEffect(() => {
-    setIndex(null)
-  }, [count])
 
   useEffect(() => {
     const el = areaRef.current
@@ -33,16 +27,19 @@ export function useChartScrub(count: number) {
       if (drag.current?.scrubbing) event.preventDefault()
     }
     el.addEventListener('touchmove', onTouchMove, { passive: false })
-    return () => el.removeEventListener('touchmove', onTouchMove)
+    return () => {
+      el.removeEventListener('touchmove', onTouchMove)
+      if (drag.current?.timer != null) window.clearTimeout(drag.current.timer)
+      drag.current = null
+    }
   }, [count])
 
   function indexAt(clientX: number): number {
     const el = areaRef.current
-    const n = countRef.current
-    if (!el || n <= 0) return 0
+    if (!el || count <= 0) return 0
     const rect = el.getBoundingClientRect()
     const ratio = (clientX - rect.left) / rect.width
-    return Math.max(0, Math.min(n - 1, Math.floor(ratio * n)))
+    return Math.max(0, Math.min(count - 1, Math.floor(ratio * count)))
   }
 
   function clearTimer() {

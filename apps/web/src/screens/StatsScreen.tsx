@@ -1,311 +1,209 @@
-import type { Book, Category, Tag } from '@autobill/shared'
+import type { Book, TagFilter } from '@autobill/shared'
+import { ChevronRight } from 'lucide-react'
 import { useMemo, useState, type ReactNode } from 'react'
 import { BarChart, LineChart, TagAmountList } from '../components/Charts'
+import { EntryFilters, type FilterProps } from '../components/EntryFilters'
 import { MonthPager } from '../components/MonthPager'
-import { TagChip } from '../components/TagChip'
 import { YearPager } from '../components/YearPager'
 import { useBookEntries } from '../hooks/useLedger'
 import { useI18n } from '../i18n'
-import { categoryColor } from '../lib/categories'
 import { formatYuan } from '../lib/money'
-import {
-  buildPeriodStats,
-  formatShare,
-  sanitizeTagFocus,
-  type CategoryBreakdown,
-  type StatsMode,
-  type TagSlice,
-} from '../lib/stats'
-import { monthKey, yearKey } from '../lib/time'
+import { buildPeriodStats, type StatsMode } from '../lib/stats'
+import { displayTags } from '../lib/tagSuggestions'
+import { drillIntoTag, hasFilters } from '../lib/tags'
 
-type Props = {
+type Props = FilterProps & {
   book: Book
-  tags: Tag[]
-  categories: Category[]
+  month: string
+  onMonthChange: (month: string) => void
   savings: number
+  onOpenLedger: () => void
 }
 
-export function StatsScreen({ book, tags, categories, savings }: Props) {
-  const { t } = useI18n()
+const labels = {
+  zh: {
+    matches: '符合条件的笔数',
+    open: '查看流水',
+    coverage: '标签覆盖金额',
+    hint: '总额里每笔只算一次。同一笔可计入多个标签，各项金额和比例不能相加。',
+    bookAssets: '全账本资产',
+    untagged: '未打标签',
+  },
+  en: {
+    matches: 'Matches',
+    open: 'View entries',
+    coverage: 'Tag coverage',
+    hint: 'Totals count each entry once. Tags can overlap, so their amounts and percentages may not add up.',
+    bookAssets: 'Assets for the entire book',
+    untagged: 'Untagged',
+  },
+}
+
+export function StatsScreen(props: Props) {
+  const { book, month, onMonthChange, savings, onOpenLedger, ...filters } = props
+  const { t, locale } = useI18n()
+  const text = labels[locale]
+  const { filter, query, onFilterChange, tags: rawTags } = props
+  const tags = useMemo(() => displayTags(rawTags), [rawTags])
   const [mode, setMode] = useState<StatsMode>('month')
-  const [month, setMonth] = useState(monthKey())
-  const [year, setYear] = useState(yearKey())
-  const [expenseFocus, setExpenseFocus] = useState<string[]>([])
-  const [incomeFocus, setIncomeFocus] = useState<string[]>([])
   const entries = useBookEntries(book.id)
-  const period = mode === 'month' ? month : year
-  const expenseTagIds = useMemo(() => sanitizeTagFocus(expenseFocus, tags), [expenseFocus, tags])
-  const incomeTagIds = useMemo(() => sanitizeTagFocus(incomeFocus, tags), [incomeFocus, tags])
+  const monthly = mode === 'month'
+  const period = monthly ? month : month.slice(0, 4)
+  const filtered = hasFilters(filter, query)
   const stats = useMemo(
     () =>
-      buildPeriodStats(mode, period, entries, tags, categories, book.openingBalanceCents ?? 0, {
-        expenseTagIds,
-        incomeTagIds,
+      buildPeriodStats(mode, period, entries, tags, book.openingBalanceCents ?? 0, {
+        filter,
+        query,
+        currency: book.currency,
       }),
-    [mode, period, entries, tags, categories, book.openingBalanceCents, expenseTagIds, incomeTagIds],
+    [mode, period, entries, tags, book.openingBalanceCents, book.currency, filter, query],
   )
+  const slices = [
+    { kind: 'expense', slice: stats.expenseTagSlice },
+    { kind: 'income', slice: stats.incomeTagSlice },
+    { kind: 'reimbursement', slice: stats.reimbursementTagSlice },
+  ] as const
 
-  const monthly = mode === 'month'
-  const avgExpenseLabel = monthly ? t.stats.avgExpenseDay : t.stats.avgExpenseMonth
-  const avgIncomeLabel = monthly ? t.stats.avgIncomeDay : t.stats.avgIncomeMonth
-  const expenseChartTitle = `${monthly ? t.stats.expense : t.stats.monthlyExpense}${focusSuffix(expenseTagIds, tags)}`
-  const incomeChartTitle = `${monthly ? t.stats.income : t.stats.monthlyIncome}${focusSuffix(incomeTagIds, tags)}`
+  function drill(next: TagFilter) {
+    onFilterChange(next)
+    window.scrollTo(0, 0)
+  }
 
   return (
     <div className="flex flex-col gap-8">
       <header className="flex flex-col gap-5">
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
-          <h1 className="shrink-0 whitespace-nowrap text-[40px] leading-none font-bold tracking-[-0.03em]">
+        <div className="flex flex-wrap items-center justify-between gap-x-1 gap-y-2">
+          <h1 className="shrink-0 whitespace-nowrap text-[30px] leading-none font-bold tracking-[-0.03em] min-[375px]:text-[34px] min-[390px]:text-[36px] min-[400px]:text-[40px]">
             {t.stats.title}
           </h1>
-          <div className="ml-auto flex shrink-0 items-center gap-1.5">
-            <ModeSwitch
-              mode={mode}
-              onChange={(next) => {
-                setMode(next)
-                if (next === 'year') setYear(month.slice(0, 4))
-                else setMonth((current) => `${year}-${current.slice(5, 7)}`)
-              }}
-            />
-            <div className="w-[10.75rem] shrink-0">
-              {mode === 'month' ? (
-                <MonthPager month={month} onChange={setMonth} />
-              ) : (
-                <YearPager year={year} onChange={setYear} />
-              )}
-            </div>
+          <div className="ml-auto flex shrink-0 items-center min-[390px]:gap-1.5">
+            <ModeSwitch mode={mode} onChange={setMode} />
+            {monthly ? (
+              <MonthPager month={month} onChange={onMonthChange} />
+            ) : (
+              <YearPager year={period} onChange={(year) => onMonthChange(year + month.slice(4))} />
+            )}
           </div>
         </div>
-        <div className="stats-metrics grid w-full grid-cols-2 gap-x-10 gap-y-5 min-[520px]:grid-cols-4">
-          <Stat label={t.stats.totalExpense} value={formatYuan(stats.expense, { sign: 'never' })} tone="expense" />
-          <Stat label={t.stats.totalIncome} value={formatYuan(stats.income, { sign: 'never' })} tone="income" />
+        <EntryFilters key={book.id} bookId={book.id} {...filters} tags={tags} />
+        <div
+          aria-live="polite"
+          className="stats-metrics grid w-full grid-cols-2 gap-x-5 gap-y-4 min-[520px]:grid-cols-4"
+        >
+          <Stat label={t.stats.totalExpense} value={formatYuan(stats.expense)} tone="expense" />
+          <Stat label={t.stats.totalIncome} value={formatYuan(stats.income)} tone="income" />
           <Stat
-            className="min-[520px]:col-start-1 min-[520px]:row-start-2"
-            label={avgExpenseLabel}
-            value={formatYuan(stats.avgExpense, { sign: 'never' })}
+            label={t.stats.netExpense}
+            value={formatYuan(stats.netExpense)}
+            tone={stats.netExpense < 0 ? 'income' : 'expense'}
+          />
+          <Stat label={t.stats.reimbursement} value={formatYuan(stats.reimbursement)} tone="reimbursement" />
+          <Stat
+            label={t.stats.net}
+            value={formatYuan(stats.net)}
+            tone={stats.net < 0 ? 'expense' : 'income'}
+          />
+          {filtered ? (
+            <Stat
+              label={stats.excludedCurrencyCount ? t.ledger.includedCount : text.matches}
+              value={String(stats.count)}
+              tone="ink"
+            />
+          ) : (
+            <Stat label={t.stats.assets} value={formatYuan(savings)} tone="ink" />
+          )}
+          <Stat
+            label={monthly ? t.stats.avgExpenseDay : t.stats.avgExpenseMonth}
+            value={formatYuan(stats.avgExpense)}
             tone="expense"
           />
           <Stat
-            className="min-[520px]:col-start-2 min-[520px]:row-start-2"
-            label={avgIncomeLabel}
-            value={formatYuan(stats.avgIncome, { sign: 'never' })}
+            label={monthly ? t.stats.avgIncomeDay : t.stats.avgIncomeMonth}
+            value={formatYuan(stats.avgIncome)}
             tone="income"
           />
-          <Stat
-            className="min-[520px]:col-start-3 min-[520px]:row-start-1"
-            label={t.stats.net}
-            value={formatYuan(stats.net, { sign: stats.net < 0 ? 'auto' : 'never' })}
-            tone={stats.net < 0 ? 'expense' : 'income'}
-          />
-          <Stat
-            className="min-[520px]:col-start-4 min-[520px]:row-start-1"
-            label={t.stats.assets}
-            value={formatYuan(savings, { sign: savings < 0 ? 'auto' : 'never' })}
-            tone="ink"
-          />
         </div>
+        {stats.reimbursement > 0 && (
+          <p className="text-xs leading-relaxed text-muted">{t.stats.reimbursementHint}</p>
+        )}
+        {stats.excludedCurrencyCount > 0 && (
+          <p className="text-xs leading-relaxed text-muted">
+            {t.ledger.excludedCurrency(stats.excludedCurrencyCount, book.currency)}
+          </p>
+        )}
       </header>
-
-      <ChartBlock title={expenseChartTitle}>
-        <BarChart points={stats.expenseSeries} color="var(--color-chart-expense)" />
-      </ChartBlock>
-      <ChartBlock title={incomeChartTitle}>
-        <BarChart points={stats.incomeSeries} color="var(--color-chart-income)" />
-      </ChartBlock>
-      <ChartBlock title={t.stats.assetChart}>
-        <LineChart points={stats.assetSeries} color="var(--color-chart-asset)" />
-      </ChartBlock>
-      <ChartBlock title={t.stats.expenseCategories}>
-        <CategoryRows
-          breakdown={stats.expenseCategories}
-          categories={categories}
-          empty={t.stats.noData}
-        />
-      </ChartBlock>
-      <ChartBlock title={t.stats.incomeCategories}>
-        <CategoryRows
-          breakdown={stats.incomeCategories}
-          categories={categories}
-          empty={t.stats.noData}
-        />
-      </ChartBlock>
-      <TagSliceBlock
-        title={t.stats.expenseTags}
-        tags={tags}
-        focusIds={expenseTagIds}
-        onFocus={setExpenseFocus}
-        slice={stats.expenseTagSlice}
-        empty={t.stats.emptyExpenseTags}
-      />
-      <TagSliceBlock
-        title={t.stats.incomeTags}
-        tags={tags}
-        focusIds={incomeTagIds}
-        onFocus={setIncomeFocus}
-        slice={stats.incomeTagSlice}
-        empty={t.stats.emptyIncomeTags}
-      />
-    </div>
-  )
-}
-
-function CategoryRows({
-  breakdown,
-  categories,
-  empty,
-}: {
-  breakdown: CategoryBreakdown
-  categories: Category[]
-  empty: string
-}) {
-  const { t } = useI18n()
-  if (breakdown.groups.length === 0 && breakdown.uncategorizedCents === 0) {
-    return <p className="py-6 text-sm text-muted">{empty}</p>
-  }
-  return (
-    <div className="flex flex-col gap-1.5">
-      {breakdown.groups.map((group) => (
-        <div key={group.category.id} className="flex flex-col gap-1">
-          <CategoryRow
-            category={group.category}
-            color={group.category.color}
-            cents={group.cents}
-            share={group.share}
-          />
-          {group.children.length > 0 ? (
-            <div className="ml-3 flex flex-col gap-1 border-l border-line pl-3">
-              {group.children.map((child) => (
-                <CategoryRow
-                  key={child.category.id}
-                  category={child.category}
-                  color={categoryColor(categories, child.category)}
-                  cents={child.cents}
-                  share={child.share}
-                />
-              ))}
+      <section className="flex flex-col gap-4 border-t border-line pt-5">
+        <div>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <h2 className="text-base font-semibold">{text.coverage}</h2>
+            {slices.some(({ slice }) => slice.items.length) && (
+              <span className="hidden text-xs text-muted min-[520px]:inline">{t.stats.drillHint}</span>
+            )}
+            {monthly && (
+              <button
+                type="button"
+                className="ml-auto flex min-h-9 items-center gap-1 rounded-md bg-field px-3 text-sm hover:bg-field-hover"
+                onClick={onOpenLedger}
+              >
+                {text.open}
+                <ChevronRight size={15} />
+              </button>
+            )}
+          </div>
+          <p className="mt-1.5 text-xs leading-relaxed text-muted">{text.hint}</p>
+        </div>
+        {slices.every(({ slice }) => !slice.total) && (
+          <p className="py-5 text-center text-sm text-muted">{t.stats.noData}</p>
+        )}
+        {slices.map(({ kind, slice }) => {
+          if (!slice.total) return null
+          return (
+            <div key={kind}>
+              <h3 className="mb-1 flex items-center justify-between text-sm font-medium">
+                {t.stats[kind]}
+                <span className="tabular-nums">{formatYuan(slice.total)}</span>
+              </h3>
+              <TagAmountList
+                slice={slice}
+                onSelectTag={(id) => drill(drillIntoTag(filter, id))}
+                onUntagged={
+                  slice.requiredCount || filter.untagged ? undefined : () => drill({ untagged: true })
+                }
+                remainderLabel={
+                  slice.requiredCount === 0
+                    ? text.untagged
+                    : slice.requiredCount === 1
+                      ? t.stats.tagOnly
+                      : t.stats.tagOnlyMany
+                }
+              />
             </div>
-          ) : null}
-        </div>
-      ))}
-      {breakdown.uncategorizedCents > 0 ? (
-        <div className="flex items-center justify-between gap-3 py-1 text-sm">
-          <span className="flex items-center gap-2 text-muted">
-            <span className="size-2 rounded-full bg-faint" />
-            {t.categories.uncategorized}
-          </span>
-          <span className="flex items-baseline gap-2 tabular-nums">
-            <span>{formatYuan(breakdown.uncategorizedCents, { sign: 'never' })}</span>
-            <span className="w-11 text-right text-xs text-faint">
-              {formatShare(breakdown.uncategorizedCents, breakdown.total)}
-            </span>
-          </span>
-        </div>
-      ) : null}
+          )
+        })}
+      </section>
+      <ChartBlock title={monthly ? t.stats.expense : t.stats.monthlyExpense}>
+        <BarChart key={period} points={stats.expenseSeries} color="var(--color-chart-expense)" />
+      </ChartBlock>
+      <ChartBlock title={monthly ? t.stats.income : t.stats.monthlyIncome}>
+        <BarChart key={period} points={stats.incomeSeries} color="var(--color-chart-income)" />
+      </ChartBlock>
+      {stats.reimbursement > 0 && (
+        <ChartBlock title={monthly ? t.stats.reimbursement : t.stats.monthlyReimbursement}>
+          <BarChart key={period} points={stats.reimbursementSeries} color="var(--color-reimbursement)" />
+        </ChartBlock>
+      )}
+      <ChartBlock title={filtered ? text.bookAssets : t.stats.assetChart}>
+        <LineChart key={period} points={stats.assetSeries} color="var(--color-chart-asset)" />
+      </ChartBlock>
     </div>
   )
-}
-
-function CategoryRow({
-  category,
-  color,
-  cents,
-  share,
-}: {
-  category: Category
-  color: string
-  cents: number
-  share: number
-}) {
-  return (
-    <div className="flex items-center justify-between gap-3 py-1 text-sm">
-      <span className="flex min-w-0 items-center gap-2">
-        <span className="size-2 shrink-0 rounded-full" style={{ background: color }} />
-        <span className="truncate">{category.name}</span>
-      </span>
-      <span className="flex shrink-0 items-baseline gap-2 tabular-nums">
-        <span>{formatYuan(cents, { sign: 'never' })}</span>
-        <span className="w-11 text-right text-xs text-faint">{share}%</span>
-      </span>
-    </div>
-  )
-}
-
-function TagSliceBlock({
-  title,
-  tags,
-  focusIds,
-  onFocus,
-  slice,
-  empty,
-}: {
-  title: string
-  tags: Tag[]
-  focusIds: string[]
-  onFocus: (ids: string[]) => void
-  slice: TagSlice
-  empty: string
-}) {
-  const { t } = useI18n()
-  const tagMap = new Map(tags.map((tag) => [tag.id, tag]))
-  const focused = focusIds.map((id) => tagMap.get(id)).filter((tag): tag is Tag => Boolean(tag))
-
-  return (
-    <section>
-      <div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1.5">
-        <h2 className="text-sm font-medium">{title}</h2>
-        {slice.focused ? null : <span className="text-xs text-faint">{t.stats.drillHint}</span>}
-        {focused.map((tag, index) => (
-          <TagChip
-            key={tag.id}
-            tag={tag}
-            size="sm"
-            active
-            onClick={() => {
-              const next =
-                index === focused.length - 1 ? focusIds.slice(0, index) : focusIds.slice(0, index + 1)
-              onFocus(next)
-            }}
-          />
-        ))}
-        {slice.focused ? (
-          <>
-            <span className="text-xs tabular-nums text-muted">
-              {formatYuan(slice.total, { sign: 'never' })}
-            </span>
-            <button
-              type="button"
-              className="px-1 text-xs text-muted hover:text-ink"
-              onClick={() => onFocus([])}
-            >
-              {t.stats.clearFocus}
-            </button>
-          </>
-        ) : null}
-      </div>
-      <TagAmountList
-        items={slice.items}
-        empty={empty}
-        onSelectTag={(id) => onFocus(focusIds.includes(id) ? focusIds : [...focusIds, id])}
-        selectLabel={t.stats.drillTag}
-        shareTotal={slice.focused ? slice.total : undefined}
-        remainderCents={slice.remainderCents}
-        remainderLabel={focusIds.length > 1 ? t.stats.tagOnlyMany : t.stats.tagOnly}
-      />
-    </section>
-  )
-}
-
-function focusSuffix(ids: string[], tags: Tag[]): string {
-  if (ids.length === 0) return ''
-  const tagMap = new Map(tags.map((tag) => [tag.id, tag]))
-  const names = ids.map((id) => tagMap.get(id)?.name).filter((name): name is string => Boolean(name))
-  return names.length ? ` · ${names.join(' · ')}` : ''
 }
 
 function ModeSwitch({ mode, onChange }: { mode: StatsMode; onChange: (mode: StatsMode) => void }) {
   const { t } = useI18n()
   return (
-    <div className="w-[4.25rem] shrink-0 overflow-hidden rounded-md bg-hover p-[3px]">
+    <div className="w-16 min-[390px]:w-[4.25rem] shrink-0 overflow-hidden rounded-md bg-hover p-[3px]">
       <div className="relative grid grid-cols-2">
         <span
           className="pointer-events-none absolute inset-y-0 left-0 w-1/2 rounded bg-page transition-[left] duration-200 ease-out"
@@ -315,6 +213,7 @@ function ModeSwitch({ mode, onChange }: { mode: StatsMode; onChange: (mode: Stat
           <button
             key={item}
             type="button"
+            aria-pressed={mode === item}
             onClick={() => onChange(item)}
             className={`relative z-10 w-full py-1 text-center text-sm transition-colors duration-200 ${
               mode === item ? 'text-ink' : 'text-muted hover:text-ink'
@@ -341,19 +240,23 @@ function Stat({
   label,
   value,
   tone,
-  className,
 }: {
   label: string
   value: string
-  tone: 'expense' | 'income' | 'ink'
-  className?: string
+  tone: 'expense' | 'income' | 'reimbursement' | 'ink'
 }) {
-  const valueClass =
-    tone === 'expense' ? 'text-expense' : tone === 'income' ? 'text-income' : 'text-ink'
+  const valueClass = {
+    expense: 'text-expense',
+    income: 'text-income',
+    reimbursement: 'text-reimbursement',
+    ink: 'text-ink',
+  }[tone]
   return (
-    <div className={className}>
-      <div className="whitespace-nowrap text-xs text-faint">{label}</div>
-      <div className={`mt-1 text-[15px] font-medium tabular-nums tracking-tight ${valueClass}`}>
+    <div>
+      <div className="text-xs text-muted">{label}</div>
+      <div
+        className={`mt-1 text-[15px] font-medium tabular-nums tracking-tight [overflow-wrap:anywhere] ${valueClass}`}
+      >
         {value}
       </div>
     </div>

@@ -1,23 +1,24 @@
-import { ChartColumn, Layers, Menu, Plus, Settings } from 'lucide-react'
+import type { TagFilter } from '@autobill/shared'
+import { ChartColumn, Layers, List, Plus, Settings } from 'lucide-react'
 import { useEffect, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { seedIfNeeded } from './db/seed'
 import { fireDueSubscriptions } from './db/fireSubscriptions'
 import { detectHostedOrigin } from './sync/api'
 import { initSync, subscribeSync } from './sync/engine'
+import { usePendingReviews } from './sync/assistant'
 import { isConnected } from './sync/session'
 import {
   useBook,
-  useCategories,
-  useCategoryUsage,
   useEntries,
   useEntry,
-  useMonthStats,
   useSavings,
+  useTagRedirects,
   useTagUsage,
   useTags,
 } from './hooks/useLedger'
 import { BrandMark } from './components/BrandMark'
+import { redirectFilter } from './lib/tags'
 import { monthKey } from './lib/time'
 import { useI18n } from './i18n'
 import { EntrySheet } from './screens/EntrySheet'
@@ -28,15 +29,14 @@ import { SettingsScreen } from './screens/SettingsScreen'
 import { StatsScreen } from './screens/StatsScreen'
 
 type Screen = 'ledger' | 'tags' | 'stats' | 'settings'
-type Boot = 'loading' | 'login' | 'app'
+type Boot = 'loading' | 'login' | 'app' | 'failed'
 
 export default function App() {
   const [boot, setBoot] = useState<Boot>('loading')
   const [hostedOrigin, setHostedOrigin] = useState<string | null>(null)
   const [screen, setScreen] = useState<Screen>('ledger')
   const [month, setMonth] = useState(monthKey())
-  const [filterTagIds, setFilterTagIds] = useState<string[]>([])
-  const [filterCategoryId, setFilterCategoryId] = useState<string | null>(null)
+  const [filter, setFilter] = useState<TagFilter>({})
   const [query, setQuery] = useState('')
   const [editor, setEditor] = useState<null | { entryId?: string }>(null)
   const { t } = useI18n()
@@ -52,7 +52,7 @@ export default function App() {
       await seedIfNeeded()
       initSync()
       setBoot('app')
-    })()
+    })().catch(() => setBoot('failed'))
   }, [])
 
   useEffect(() => {
@@ -78,29 +78,55 @@ export default function App() {
     }
   }, [boot])
 
+  const pending = usePendingReviews(boot === 'app')
   const book = useBook()
   const tags = useTags(book?.id)
-  const categories = useCategories(book?.id)
-  const categoryUsage = useCategoryUsage(book?.id)
-  const entries = useEntries(book?.id, month, filterCategoryId, filterTagIds, query)
-  const stats = useMonthStats(book?.id, month)
+  const entries = useEntries(book?.id, month)
   const usage = useTagUsage(book?.id)
   const savings = useSavings(book)
 
+  const redirects = useTagRedirects(book?.id)
+  const overview = {
+    month,
+    onMonthChange: setMonth,
+    tags,
+    usage,
+    savings,
+    redirects,
+    filter: redirectFilter(filter, redirects),
+    onFilterChange: setFilter,
+    query,
+    onQueryChange: setQuery,
+  }
+
+  useEffect(() => {
+    window.scrollTo(0, 0)
+  }, [screen])
+
+  if (boot === 'failed') {
+    return (
+      <main className="flex min-h-svh flex-col items-center justify-center gap-4 p-5">
+        <p role="alert">{t.boot.failed}</p>
+        <button
+          type="button"
+          className="rounded-md bg-accent px-4 py-2 text-accent-ink"
+          onClick={() => window.location.reload()}
+        >
+          {t.boot.retry}
+        </button>
+      </main>
+    )
+  }
   if (boot === 'loading') {
     return (
-      <div className="flex min-h-svh items-center justify-center text-sm text-muted">
-        {t.boot.opening}
-      </div>
+      <div className="flex min-h-svh items-center justify-center text-sm text-muted">{t.boot.opening}</div>
     )
   }
 
   if (boot === 'login') {
     if (!hostedOrigin) {
       return (
-        <div className="flex min-h-svh items-center justify-center text-sm text-muted">
-          {t.boot.opening}
-        </div>
+        <div className="flex min-h-svh items-center justify-center text-sm text-muted">{t.boot.opening}</div>
       )
     }
     return (
@@ -108,6 +134,9 @@ export default function App() {
         serverUrl={hostedOrigin}
         onLoggedIn={() => {
           initSync()
+          setFilter({})
+          setQuery('')
+          setEditor(null)
           setScreen('ledger')
           setBoot('app')
         }}
@@ -123,15 +152,41 @@ export default function App() {
           <div className="truncate text-sm font-medium">{t.appName}</div>
         </div>
         <nav className="mt-2 flex flex-col gap-0.5">
-          <NavButton current={screen} id="ledger" label={t.nav.ledger} onClick={setScreen} icon={<Menu size={16} strokeWidth={1.75} />} />
-          <NavButton current={screen} id="stats" label={t.nav.stats} onClick={setScreen} icon={<ChartColumn size={16} strokeWidth={1.75} />} />
-          <NavButton current={screen} id="tags" label={t.nav.tags} onClick={setScreen} icon={<Layers size={16} strokeWidth={1.75} />} />
-          <NavButton current={screen} id="settings" label={t.nav.settings} onClick={setScreen} icon={<Settings size={16} strokeWidth={1.75} />} />
+          <NavButton
+            current={screen}
+            id="ledger"
+            label={t.nav.ledger}
+            onClick={setScreen}
+            icon={<List size={16} strokeWidth={1.75} />}
+          />
+          <NavButton
+            current={screen}
+            id="stats"
+            label={t.nav.stats}
+            onClick={setScreen}
+            icon={<ChartColumn size={16} strokeWidth={1.75} />}
+          />
+          <NavButton
+            current={screen}
+            id="tags"
+            label={t.nav.tags}
+            onClick={setScreen}
+            icon={<Layers size={16} strokeWidth={1.75} />}
+          />
+          <NavButton
+            current={screen}
+            id="settings"
+            label={t.nav.settings}
+            count={pending}
+            onClick={setScreen}
+            icon={<Settings size={16} strokeWidth={1.75} />}
+          />
         </nav>
         <button
           type="button"
-          onClick={() => book && setEditor({})}
-          className="mt-2 flex items-center gap-2 rounded px-2 py-1.5 text-left text-sm text-muted transition-colors duration-150 hover:bg-hover"
+          disabled={!book}
+          onClick={() => setEditor({})}
+          className="mt-4 flex items-center justify-center gap-2 rounded-md bg-ink px-3 py-2 text-left text-sm font-medium text-page hover:opacity-90 disabled:opacity-40"
         >
           <Plus size={16} strokeWidth={1.75} />
           {t.nav.addEntry}
@@ -139,109 +194,87 @@ export default function App() {
       </aside>
 
       <div className="flex min-h-svh flex-col desktop:ml-[var(--sidebar-width)]">
-        <main className="mx-auto w-full max-w-[var(--content-max)] flex-1 px-5 pb-[calc(9rem+var(--sab))] pt-[calc(2.5rem+var(--sat))] desktop:px-16 desktop:pb-16 desktop:pt-[calc(3rem+var(--sat))]">
+        <main className="mx-auto w-full max-w-[var(--content-max)] flex-1 px-5 pb-[calc(6rem+var(--sab))] pt-[calc(2.5rem+var(--sat))] desktop:px-16 desktop:pb-16 desktop:pt-[calc(3rem+var(--sat))]">
           <div key={screen} className="anim-page">
-          {screen === 'ledger' && book && (
-            <LedgerScreen
-              month={month}
-              onMonthChange={setMonth}
-              stats={stats}
-              entries={entries}
-              tags={tags}
-              categories={categories}
-              usage={usage}
-              savings={savings}
-              filterCategoryId={filterCategoryId}
-              onSelectCategory={setFilterCategoryId}
-              filterTagIds={filterTagIds}
-              onToggleTag={(id) =>
-                setFilterTagIds((current) =>
-                  current.includes(id) ? current.filter((item) => item !== id) : [...current, id],
-                )
-              }
-              onClearTags={() => setFilterTagIds([])}
-              query={query}
-              onQueryChange={setQuery}
-              onOpenEntry={(id) => setEditor({ entryId: id })}
-            />
-          )}
-          {screen === 'ledger' && !book && <MissingBook onSettings={() => setScreen('settings')} />}
-          {screen === 'stats' && book && (
-            <StatsScreen book={book} tags={tags} categories={categories} savings={savings} />
-          )}
-          {screen === 'stats' && !book && <MissingBook onSettings={() => setScreen('settings')} />}
-          {screen === 'tags' && book && (
-            <ManageScreen
-              book={book}
-              tags={tags}
-              categories={categories}
-              usage={usage}
-              categoryUsage={categoryUsage}
-              onFilterTag={(id) => {
-                setFilterTagIds([id])
-                setScreen('ledger')
-              }}
-              onFilterCategory={(id) => {
-                setFilterCategoryId(id)
-                setFilterTagIds([])
-                setScreen('ledger')
-              }}
-            />
-          )}
-          {screen === 'tags' && !book && <MissingBook onSettings={() => setScreen('settings')} />}
-          {screen === 'settings' && <SettingsScreen />}
+            {screen === 'ledger' && book && (
+              <LedgerScreen
+                {...overview}
+                bookId={book.id}
+                currency={book.currency}
+                entries={entries}
+                onOpenEntry={(id) => setEditor({ entryId: id })}
+              />
+            )}
+            {screen === 'ledger' && !book && <MissingBook onSettings={() => setScreen('settings')} />}
+            {screen === 'stats' && book && (
+              <StatsScreen {...overview} book={book} onOpenLedger={() => setScreen('ledger')} />
+            )}
+            {screen === 'stats' && !book && <MissingBook onSettings={() => setScreen('settings')} />}
+            {screen === 'tags' && book && (
+              <ManageScreen
+                book={book}
+                tags={tags}
+                usage={usage}
+                onFilterTag={(id) => {
+                  setQuery('')
+                  setFilter({ tagIds: [id] })
+                  setScreen('ledger')
+                }}
+              />
+            )}
+            {screen === 'tags' && !book && <MissingBook onSettings={() => setScreen('settings')} />}
+            {screen === 'settings' && <SettingsScreen hosted={Boolean(hostedOrigin)} pending={pending} />}
           </div>
         </main>
 
-        {screen === 'ledger' && book ? (
-          <button
-            type="button"
-            onClick={() => setEditor({})}
-            aria-label={t.nav.addEntry}
-            className="fixed right-5 bottom-[calc(4.75rem+var(--sab))] z-30 flex size-14 items-center justify-center rounded-full bg-ink text-page shadow-fab transition-[transform,opacity] duration-150 hover:opacity-90 active:scale-95 desktop:hidden"
-          >
-            <Plus size={24} strokeWidth={1.75} />
-          </button>
-        ) : null}
-
         {createPortal(
-        <nav className="app-tabbar fixed inset-x-0 bottom-0 z-40 border-t border-line px-2 pb-[max(0.375rem,var(--sab))] pt-1 desktop:hidden">
-          <div className="grid grid-cols-4">
-            <NavButton
-              current={screen}
-              id="ledger"
-              label={t.nav.ledger}
-              onClick={setScreen}
-              icon={<Menu size={22} strokeWidth={1.75} />}
-              stacked
-            />
-            <NavButton
-              current={screen}
-              id="stats"
-              label={t.nav.stats}
-              onClick={setScreen}
-              icon={<ChartColumn size={22} strokeWidth={1.75} />}
-              stacked
-            />
-            <NavButton
-              current={screen}
-              id="tags"
-              label={t.nav.tags}
-              onClick={setScreen}
-              icon={<Layers size={22} strokeWidth={1.75} />}
-              stacked
-            />
-            <NavButton
-              current={screen}
-              id="settings"
-              label={t.nav.settings}
-              onClick={setScreen}
-              icon={<Settings size={22} strokeWidth={1.75} />}
-              stacked
-            />
-          </div>
-        </nav>,
-        document.body,
+          <nav className="app-tabbar fixed inset-x-0 bottom-0 z-40 border-t border-line px-2 pb-[max(0.375rem,var(--sab))] pt-1 desktop:hidden">
+            <div className="grid grid-cols-5 items-center">
+              <NavButton
+                current={screen}
+                id="ledger"
+                label={t.nav.ledger}
+                onClick={setScreen}
+                icon={<List size={22} strokeWidth={1.75} />}
+                stacked
+              />
+              <NavButton
+                current={screen}
+                id="stats"
+                label={t.nav.stats}
+                onClick={setScreen}
+                icon={<ChartColumn size={22} strokeWidth={1.75} />}
+                stacked
+              />
+              <button
+                type="button"
+                disabled={!book}
+                onClick={() => setEditor({})}
+                aria-label={t.nav.addEntry}
+                className="mx-auto grid size-11 place-items-center rounded-full bg-ink text-page transition-transform active:scale-95 disabled:opacity-40"
+              >
+                <Plus size={24} strokeWidth={1.75} />
+              </button>
+              <NavButton
+                current={screen}
+                id="tags"
+                label={t.nav.tags}
+                onClick={setScreen}
+                icon={<Layers size={22} strokeWidth={1.75} />}
+                stacked
+              />
+              <NavButton
+                current={screen}
+                id="settings"
+                label={t.nav.settings}
+                count={pending}
+                onClick={setScreen}
+                icon={<Settings size={22} strokeWidth={1.75} />}
+                stacked
+              />
+            </div>
+          </nav>,
+          document.body,
         )}
       </div>
 
@@ -249,7 +282,6 @@ export default function App() {
         <EntryEditor
           book={book}
           tags={tags}
-          categories={categories}
           usage={usage}
           entryId={editor.entryId}
           onClose={() => setEditor(null)}
@@ -282,6 +314,7 @@ function NavButton({
   onClick,
   icon,
   stacked = false,
+  count = 0,
 }: {
   current: Screen
   id: Screen
@@ -289,11 +322,13 @@ function NavButton({
   onClick: (screen: Screen) => void
   icon?: ReactNode
   stacked?: boolean
+  count?: number
 }) {
   const active = current === id
   return (
     <button
       type="button"
+      aria-current={active ? 'page' : undefined}
       onClick={() => onClick(id)}
       className={`relative flex w-full items-center rounded-md transition-colors duration-150 ${
         stacked
@@ -306,8 +341,15 @@ function NavButton({
         className={`pointer-events-none absolute inset-0 rounded-md ${active ? 'bg-active' : ''}`}
       />
       {icon ? (
-        <span className={`relative z-10 flex shrink-0 items-center justify-center ${stacked ? 'size-[22px]' : 'size-4'}`}>
+        <span
+          className={`relative z-10 flex shrink-0 items-center justify-center ${stacked ? 'size-[22px]' : 'size-4'}`}
+        >
           {icon}
+          {count > 0 && (
+            <span className="absolute -right-3 -top-1 min-w-4 rounded-full bg-accent px-1 text-center text-[10px] leading-4 text-accent-ink">
+              {count}
+            </span>
+          )}
         </span>
       ) : null}
       <span className="relative z-10">{label}</span>
@@ -318,20 +360,22 @@ function NavButton({
 function EntryEditor({
   book,
   tags,
-  categories,
   usage,
   entryId,
   onClose,
 }: {
   book: NonNullable<ReturnType<typeof useBook>>
   tags: ReturnType<typeof useTags>
-  categories: ReturnType<typeof useCategories>
   usage: Record<string, number>
   entryId?: string
   onClose: () => void
 }) {
   const entry = useEntry(entryId)
   const { t } = useI18n()
+  useEffect(() => {
+    if (entryId && entry === null) onClose()
+  }, [entryId, entry, onClose])
+  if (entry === null) return null
   if (entryId && !entry) {
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-overlay text-sm text-muted">
@@ -339,14 +383,5 @@ function EntryEditor({
       </div>
     )
   }
-  return (
-    <EntrySheet
-      book={book}
-      tags={tags}
-      categories={categories}
-      usage={usage}
-      entry={entry}
-      onClose={onClose}
-    />
-  )
+  return <EntrySheet book={book} tags={tags} usage={usage} entry={entry} onClose={onClose} />
 }

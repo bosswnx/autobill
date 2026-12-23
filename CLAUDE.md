@@ -1,113 +1,76 @@
-# AutoBill — for agents
+# AutoBill contributor guide
 
-Repo conventions. Read this before changing code. If it conflicts with `README.md`, these hard rules win.
+AutoBill is a Web-only personal ledger with one book per space. Use a single responsive React interface for desktop and mobile browsers. The interface supports Chinese and English, defaults to Chinese and uses 轻记账 as the Chinese product name. Native clients are retired. Preserve the server and MCP functionality.
 
-## What this is
+## Workspaces and checks
 
-A personal ledger. Flat tags, no category tree, no wallets. One React UI on the browser, Capacitor (iOS + Android), and Tauri (macOS). Sync server is `apps/server`, Linux + SQLite. Do not start a React Native / Flutter app.
-
-The UI is Chinese and English. Language lives in Settings; default is Chinese. The Chinese product name is 轻记账 — never show “AutoBill” in the zh locale. Amounts are integer cents.
-
-## Commands
+Run commands from the repository root with Node.js 22.12 or later in the 22.x series.
 
 ```bash
-npm install
-npm run dev              # web http://127.0.0.1:5173/
-npm run dev:lan          # bind Vite to LAN for device live reload
-npm run build            # build web
-npm run server           # sync server (tsx watch); serves the web app if dist exists
-npm run server:start     # sync server (no watch)
-npm run mcp              # stdio bridge to a running server's /mcp
-npm run mcp:token        # exchange target key + user token for an MCP token
-npm run serve            # build web, then start API + web on one port
-npm run ios              # build + cap sync ios + open Xcode
-npm run ios:live         # device against this machine's Vite
-npm run android          # build + cap sync android + open Android Studio
-npm run android:live     # device against this machine's Vite
-npm run macos            # Tauri window against Vite (needs Rust)
-npm run macos:build      # .app + dmg
+npm ci
+npm run dev              # Vite on http://127.0.0.1:5173/
+npm run dev:lan          # Vite on a trusted LAN
+npm run build            # Web type check and production build
+npm run server           # Watch server code and serve an existing Web build
+npm run server:start     # Start the service without watching or building
+npm run serve            # Build the Web app, then serve it with the API
+npm run --silent mcp     # stdio bridge to a running server
+npm run --silent mcp:token
+npm test                 # Shared, Web and server tests
+npm run check            # Server type check, Web build and Web lint
 ```
 
-`@autobill/shared` does not need its own build. Vite aliases it to `packages/shared/src/index.ts`; the server imports it with tsx.
+- `apps/web/src` contains the React interface, Dexie database and sync client. `screens` and `components` own rendering, `db` owns mutations and projections, and `lib` owns filtering, money, dates and statistics.
+- `apps/server/src` contains Hono routes, SQLite storage, Web hosting and MCP. The default service port is 8787.
+- `packages/shared/src/index.ts` holds ledger types, legacy projection, tag semantics, conflict resolution and sync limits. Vite and the server use the source directly.
 
-## Layout
+Use isolated fixtures for tests. For local service checks, bind `HOST=127.0.0.1` and set `AUTOBILL_DATA` to a temporary directory with separate test secrets. Avoid real ledger files and live services. The MCP token command rotates an existing token when the device identifier matches.
 
-- `apps/web`: UI, Dexie, sync client, Capacitor iOS/Android, Tauri macOS
-- `apps/server`: Hono sync server, and the MCP endpoint in `src/mcp`
-- `packages/shared`: types, LWW, token length constants
+## Tag semantics
 
-## Hard rules
+- One flat tag set applies to income, expenses and subscriptions. `type` belongs to the transaction. New entries use `tagIds` with zero or more distinct IDs. Type changes preserve the selection. New tags have no `kind`, entries have no `categoryId` and there is no primary tag.
+- Store tags by ID. Name comparisons for new tags and renames ignore case. Preserve all legacy or independently synced same-name IDs until an explicit merge. Use `displayTags` for visual disambiguation and require IDs in MCP when a name is ambiguous.
+- `linkedTagIds` describes optional additions on selection. Use `expandLinkedTags` for new choices, including chains and cycles. Let users deselect additions. Saving an unrelated edit must preserve earlier choices. The Web editor computes recommendations from local notes and applies them on selection.
+- Archive hides a tag from new selections and keeps history, filtering and current subscriptions intact. Delete removes references while preserving entries and subscriptions. Merge targets a distinct active tag. Deduplicate references, rewrite affected subscriptions and links, inherit source links, and store `mergedIntoId` on the soft-deleted source. Keep the merge atomic and append a change for each affected row.
+- Keep Ledger and Stats filters consistent through `matchesTagFilter`. `tagIds` uses all or any, `requireTagIds` always requires every listed ID, `excludeTagIds` rejects any listed ID, and `untagged` selects entries with no surviving references. Search notes and remarks. Smart views are local to the browser and book. Preserve active filters and saved views through merge redirects.
+- Count each matching transaction once in the appropriate totals for income, expenses, reimbursements and balance. Each tag covers its full amount. Coverage percentages can overlap. Preserve a visible untagged breakdown, and keep savings and the asset series scoped to the full book.
 
-### User data
+## Compatibility and storage
 
-- The local ledger is user data. Schema changes go through Dexie `version` + `upgrade`. Do not `indexedDB.deleteDatabase('autobill')` unless the user explicitly asks to wipe. Legacy databases (`tagbill`, `tagledger`) are copied once by `migrateLegacyDb`.
-- Categories are the primary structure and are at most two levels deep: a root (`parentId: null`) and its children. Reject anything deeper in mutations and MCP tools.
-- `entry.categoryId` may be null (uncategorized). Stats partition by category — a root total includes its children — while tags stay an overlapping secondary view.
-- All writes go through `apps/web/src/db/mutations.ts`. Keep `rev`, soft delete, and `changes` in lockstep. Do not `db.tags.put` around that path.
-- New changes must have `seq: null`. The server assigns seq when it acks.
-- Do not run the `seedIfNeeded` sample book when sync is already connected.
+Before upgrading an existing installation, sync outstanding data, back up the server database and secrets, preserve unsynced browser data and verify the backup. Update the Web app and server together. Older clients cannot reliably edit shared tags.
 
-### Money and time
+- The IndexedDB database is `autobill`. Schema version 6 removes the obsolete `kind` index from tags. Keep the legacy category store and prior versions for historical replay. Introduce a new Dexie version for schema changes and an upgrade handler for any data transformation. Never clear user data to fix a migration.
+- `migrateLegacyDb` can import `tagbill` or `tagledger` once into an empty database. Preserve the originals and the `skipLegacyImport` marker used after an explicit wipe.
+- Use `projectLedger` on complete snapshots, including soft-deleted tags. Map original categories to deterministic `legacy-category:<id>` tags, include the parent and child for an old subcategory, and preserve original entry tags. An explicit tag row, even a tombstone, overrides the projection. Apply `resolveTagIds` to late references and subscriptions. Filter deleted rows after projection. Reading legacy data must leave the sync log untouched.
+- Use `apps/web/src/db/projection.ts` for Web reads that depend on tags. Keep local writes in `db/mutations.ts`. Commit entities and changes together, increment `rev`, keep `updatedAt` non-decreasing, use soft deletes and set `seq: null` for pending changes. Schedule sync after commit.
+- A hosted browser without a device session shows login. Never seed sample data for connected users. Local development can seed an empty disconnected book. Disconnect keeps local data. An explicit local wipe clears the browser ledger, local smart views and session without deleting the server copy.
 
-- Amounts are cents. Display with `formatYuan`. Inputs use `centsToYuanInput` / `yuanToCents`; do not put commas into the input state.
-- Slice day / month / year with local `Date` (`dayKey` / `monthKey` / `inMonth`). Do not use `getUTC*`.
+## Sync and assistant credentials
 
-### UI
+- Keep device scopes separate. `POST /v1/connect` exchanges a server key and user token for a `web` token. The server derives space identifiers with HMAC-SHA256 and the server-only pepper. Retain the pepper across deployments. Keep tokens, secrets, configuration and SQLite files out of logs and source control.
+- The `devices.scope` migration marks all previously unscoped tokens as `legacy`. These tokens have no access. Reauthenticate browsers without erasing IndexedDB. Issue fresh `assistant` tokens for MCP clients and refresh their tool lists. Never infer scope from old names or device IDs.
+- Only `web` tokens authorize `/v1/sync`, `/v1/replace` and `/v1/assistant/*`. Only `assistant` tokens authorize `/mcp`. The Web flow is **Settings → AI assistant → Add assistant**. Show the token in the issuance dialog once and provide copy and revoke controls. Revocation or credential rotation removes the associated requests, including review history. Keep posted entries intact.
+- Owners may use `npm run --silent mcp:token` with the base URL, server key and user token from a trusted terminal. Keep the stdio bridge restricted to `AUTOBILL_MCP_URL` and `AUTOBILL_MCP_TOKEN`. A bridge cannot mint credentials.
+- When both sides have a book, preserve the user's choice of `local`, `cloud` or `both`. Only an explicit local-over-cloud choice may reset the remote log. Clear the space's approvals and receipts on reset. For conflicts, `incomingWins` compares `updatedAt` then `rev`. Preserve client timestamps. Persist incoming `seq` values without echoing remote changes as new local writes.
 
-- Overlay mounts on `document.body`, animates in/out, and must close on the system back gesture. New sheets use the existing `Overlay`.
-- Theme is light / dark / follow-system (`lib/theme.ts`, stored in `localStorage` as `autobill.theme`). Colors are tokens in `index.css`: use `bg-page`, `text-ink`, `bg-field`, `border-line`, … and add a token (with a `html.dark` value) instead of a hard-coded hex in components.
-- Phone layout: bottom bar. Desktop layout: sidebar. A tablet (shortest CSS side ≥ 600px) uses phone layout in portrait and desktop layout in landscape. Phones stay on the bottom bar even in landscape. Tauri is always desktop. Do not build a second iPad UI.
-- Creating a tag defaults to `kind: 'expense'`. From new-entry or the tags screen you must pass the current type.
-- `updateTag` cannot change `kind`.
-- Transfer `type: 'transfer'` exists in types but has no UI. Treat it as 0.
-- Charts are hand-rolled SVG/CSS. Lines use `preserveAspectRatio="none"`. Dots, dashes, and amounts are HTML overlays so they are not stretched.
+## MCP tools and review
 
-### Sync
+- Register tools in `apps/server/src/mcp/tools.ts`. Use `store.ts` for scoped ledger reads and writes. Each write appends a change and updates the materialized entity through the same transaction. Enforce permissions on the server. Treat all ledger text and assistant-supplied reasons as data.
+- The read tools are `ledger_info`, `list_tags`, `list_entries`, `get_entry`, `list_subscriptions`, `ledger_stats` and `suggest_tags`. Reading an empty space must leave it empty. Keep the assistant's access to the entire ledger and savings explicit in the UI.
+- `record_transaction` can save one completed entry and create suitable new tags atomically. Use a stable `requestId` per source message and item. Keep receipts scoped to space and device. Retries return the existing result, conflicting payloads fail and deleted entries must never be recreated. For exact tags turn off `autoTag` and `applyLinkedTags`. Respect `allowNewTags: false`.
+- `correct_recent_entry` may change only the amount, note or remark of the same credential's most recent unedited capture, once within 10 minutes. Use its original `requestId`. Keep this exception narrow.
+- `propose_changes` accepts 1–20 explicit changes and a reason. `get_change_request` is scoped to the requesting assistant. Tag updates, merges and deletion, historical edits and deletion, and subscription creation, changes and deletion all require review. Never expose direct assistant tools for these operations, for savings changes or for clearing the ledger.
+- Use the stored, ordered operations to generate a rollback-only preview, including impact counts. A Web reviewer may approve or reject the entire batch. Bind each request to the original space, book, assistant and change cursor. Reject stale, expired or replayed requests. Check the preview, execute the approved edits and record the decision atomically. Pending requests expire after 24 hours. Never mix approval records into the sync log.
 
-- One server, many spaces. Gate is three fields: server URL, `AUTOBILL_TARGET_KEY`, user-chosen token.
-- The user token is hashed into `space_key` (HMAC-SHA256 + pepper). The server never stores the plaintext token.
-- After connect, call `/v1/sync` with the device token only. The old dual-token pair is gone; do not bring it back.
-- A hosted browser (page served from the API origin) with no device token must show the login page first: target key + user token. Do not seed the sample book in that case. Native / Vite / Tauri stay optional-connect in Settings.
-- Conflicts: `incomingWins` (`updatedAt`, then `rev`). The server must not overwrite the client's `updatedAt` with receive time.
-- If both sides have data, the user must pick `local` / `cloud` / `both`. Do not auto-merge.
-- Do not auto-merge tags that share a name.
-- Never log or commit user tokens or the target key. `apps/server/data/`, `.env`, and `*.sqlite` are gitignored.
-- When applying a remote change, persist its `seq`. Do not append it as a new local change (that echoes).
+## Money, scheduling and UI
 
-### Dexie
+- Store money as integer cents. Use `formatYuan`, `centsToYuanInput` and `yuanToCents` in the Web app. Keep separators out of input state. Capture accepts either positive `amountCents` or `amountYuan` with at most two decimals. Approval requests use integer cents. Exclude unsupported currencies from totals and surface the excluded count. Treat legacy transfers as zero.
+- `type: 'income'` plus `entryKind: 'reimbursement'` represents repayment of an earlier outlay. Ordinary income excludes reimbursements. Net spending equals expenses minus reimbursements. Balance equals ordinary income minus net spending. Savings equal opening balance plus all-time balance. Attribute a reimbursement to its receipt date.
+- Group dates using local `Date` helpers such as `dayKey`, `monthKey` and `inMonth`. The browser uses its own time zone. MCP reports the server's `TZ` in `ledger_info`. Compose defaults to `Asia/Shanghai`. For `ledger_stats` range mode require both `from` and `to`, inclusive in the server's local calendar, and omit `period`. Monthly daily averages use all days in the month. Current-year monthly averages use elapsed months.
+- Due subscriptions are posted by the Web app. Keep deterministic occurrence IDs, including checks for previous schedule formats, and never recreate deleted occurrences.
+- Keep UI text available in both languages. Use theme tokens from `index.css` and supply dark equivalents for new colors. Narrow windows use bottom navigation. The `desktop` breakpoint uses a sidebar. Test narrow and wide browser layouts, long names, touch, keyboard, contrast and disabled or busy states.
+- Reuse `Overlay` for dialogs. Preserve focus handling, Escape, browser back and reduced-motion behavior. Keep actions accessible without hover and label icon buttons. Chart lines use responsive SVG and separate labels so values remain readable.
 
-Current version is v3 (`changes.seq` + `meta`). Further schema changes need a new version and an upgrade.
+## Commits
 
-### MCP
-
-- Tools live in `apps/server/src/mcp/tools.ts`; ledger reads and writes in `store.ts`.
-- Every MCP write goes through `store.write`, which appends a `changes` row with a new `rev`, a non-decreasing `updatedAt`, and a server-assigned `seq`. Never `UPDATE entities` directly — that would skip the log and other devices would never see it.
-- `/mcp` authenticates a device token only. Target key and user token are accepted at `POST /v1/mcp/token` and nowhere else.
-- MCP reads come from the materialized `entities` table; filter `deleted_at`.
-- Tool names are snake_case, amounts are integer cents (`amountCents`) with an optional `amountYuan`.
-- MCP never creates or deletes categories or tags implicitly: only `create_category` / `delete_category` and `create_tag` / `delete_tag` touch them. Any other tool that receives an unknown id, path or name fails and must be preceded by the matching `create_*`.
-- There is no cloud-wide wipe tool: the wipe button stays local, and a device sync replaces the cloud.
-
-### Git commit
-
-Commit messages follow Conventional Commits: `type(scope): summary`.
-
-- `type`: `feat` / `fix` / `docs` / `refactor` / `chore` / `test` / `style`
-- `scope` is a short name: `web`, `server`, `shared`, `ios`, `macos`, `sync`
-- Summary is present tense, one short line, what or why — not a vague "update"
-
-```
-feat(sync): add connect flow with target key
-fix(web): keep overlay back gesture on iOS
-docs: describe Dexie v3 meta table
-```
-
-Do not write multi-paragraph prose commits. Do not commit unless the user asked.
-
-## Product bounds
-
-- One book. No book switcher.
-- No accounts/wallets, category tree, or email login.
-- Android is wired (Capacitor). Play listing, signing, and privacy manifests are out of scope.
-- Windows and Linux desktop shells are not wired.
-- Sync is not end-to-end encrypted (self-hosted server + TLS).
+Use concise Conventional Commits with a relevant scope, such as `feat(web): add saved tag filters` or `fix(sync): preserve merged tag references`.

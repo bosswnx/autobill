@@ -1,6 +1,6 @@
 import { TAG_COLOR_PALETTE } from '@autobill/shared'
 import { Plus } from 'lucide-react'
-import { useId, useState } from 'react'
+import { useState } from 'react'
 import { Overlay } from './Overlay'
 import { useI18n } from '../i18n'
 
@@ -18,10 +18,7 @@ function normalize(color: string): string {
 
 export function ColorPicker({ value, onClose, onPick }: Props) {
   const { t } = useI18n()
-  const inputId = useId()
-  const [custom, setCustom] = useState(() =>
-    PRESET.has(normalize(value)) ? '' : value,
-  )
+  const [custom, setCustom] = useState(() => (PRESET.has(normalize(value)) ? '' : value))
   const active = normalize(value)
   const customActive = custom !== '' && active === normalize(custom)
 
@@ -39,7 +36,7 @@ export function ColorPicker({ value, onClose, onPick }: Props) {
               {t.common.close}
             </button>
           </div>
-          <div className="mt-4 grid grid-cols-8 justify-items-center gap-2">
+          <div className="mt-4 grid grid-cols-6 justify-items-center gap-2">
             {TAG_COLOR_PALETTE.map((item) => (
               <button
                 key={item}
@@ -52,42 +49,29 @@ export function ColorPicker({ value, onClose, onPick }: Props) {
                   active === normalize(item) ? 'outline-2 outline-offset-2 outline-ink' : ''
                 }`}
                 style={{ background: item }}
+                aria-pressed={active === normalize(item)}
                 aria-label={item}
               />
             ))}
 
             <label
-              htmlFor={inputId}
-              role="button"
-              tabIndex={0}
               title={t.colorPicker.custom}
-              aria-label={t.colorPicker.custom}
-              onKeyDown={(event) => {
-                if (event.key !== 'Enter' && event.key !== ' ') return
-                event.preventDefault()
-                document.getElementById(inputId)?.click()
-              }}
-              className={`relative flex size-7 cursor-pointer items-center justify-center rounded-full border border-dashed transition-transform duration-150 hover:scale-110 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ink ${
+              className={`relative flex size-7 cursor-pointer items-center justify-center rounded-full border border-dashed transition-transform duration-150 hover:scale-110 focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-ink ${
                 customActive ? 'outline-2 outline-offset-2 outline-ink' : ''
               } ${custom ? 'border-transparent' : 'border-faint text-muted hover:border-ink hover:text-ink'}`}
               style={custom ? { background: custom } : undefined}
             >
-              <Plus
-                size={14}
-                strokeWidth={2}
-                className={custom ? 'text-white mix-blend-difference' : ''}
-              />
+              <Plus size={14} strokeWidth={2} className={custom ? 'text-white mix-blend-difference' : ''} />
               <input
-                id={inputId}
                 type="color"
+                aria-label={t.colorPicker.custom}
                 value={custom || '#c05a3e'}
                 onChange={(event) => {
                   const next = event.target.value
                   setCustom(next)
                   onPick(next)
                 }}
-                className="sr-only"
-                tabIndex={-1}
+                className="absolute inset-0 size-full cursor-pointer opacity-0"
               />
             </label>
           </div>

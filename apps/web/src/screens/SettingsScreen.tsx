@@ -9,27 +9,21 @@ import { SavingsSection } from '../components/SavingsEditor'
 import { db } from '../db/database'
 import { ensureBookIfEmpty } from '../db/seed'
 import { wipeAllLocalData } from '../db/wipe'
-import { useBook, useSavings } from '../hooks/useLedger'
+import { useBook, useSavingsInfo } from '../hooks/useLedger'
 import { getMessages, useI18n } from '../i18n'
 import { describeSyncError, detectHostedOrigin, normalizeServerUrl, stripServerScheme } from '../sync/api'
-import {
-  connectToServer,
-  disconnect,
-  finishConnect,
-  getSyncUi,
-  runSync,
-  subscribeSync,
-} from '../sync/engine'
+import { connectToServer, disconnect, finishConnect, getSyncUi, runSync, subscribeSync } from '../sync/engine'
 import { hasLocalData } from '../sync/session'
+import { AssistantPanel } from './AssistantPanel'
 import { MergeOverlay } from './MergeOverlay'
 
 const INPUT =
   'mt-1 w-full rounded-md border border-line bg-page px-3 py-2 text-sm placeholder:text-faint hover:bg-hover focus:border-accent'
 
-export function SettingsScreen() {
+export function SettingsScreen({ hosted, pending }: { hosted: boolean; pending: number }) {
   const { t } = useI18n()
   const book = useBook()
-  const savings = useSavings(book)
+  const { savings, excludedCurrencyCount } = useSavingsInfo(book)
   const rows = useLiveQuery(() => db.meta.toArray())
   const session = rows?.find((row) => row.key === 'sync')
   const [ui, setUi] = useState(getSyncUi())
@@ -43,6 +37,7 @@ export function SettingsScreen() {
           {t.settings.title}
         </h1>
       </header>
+      {session?.deviceToken && <AssistantPanel key={session.spaceId} session={session} pending={pending} />}
       <section className="flex flex-col gap-4">
         <h2 className="text-sm font-medium text-muted">{t.settings.language}</h2>
         <LanguageSwitch />
@@ -51,7 +46,14 @@ export function SettingsScreen() {
         <h2 className="text-sm font-medium text-muted">{t.settings.theme}</h2>
         <ThemeSwitch />
       </section>
-      {book ? <SavingsSection bookId={book.id} savings={savings} /> : null}
+      {book ? (
+        <SavingsSection
+          bookId={book.id}
+          savings={savings}
+          currency={book.currency}
+          excludedCurrencyCount={excludedCurrencyCount}
+        />
+      ) : null}
       {rows === undefined ? null : session?.deviceToken ? (
         <ConnectedCard
           host={hostOf(session.serverUrl)}
@@ -62,7 +64,7 @@ export function SettingsScreen() {
       ) : (
         <ConnectForm />
       )}
-      <WipeSection />
+      <WipeSection hosted={hosted} />
     </div>
   )
 }
@@ -89,11 +91,9 @@ function ConnectedCard({
       <div className="rounded-xl border border-line px-4 py-3">
         <div className="text-sm">{t.sync.connectedTo(host)}</div>
         <div className="mt-1 text-xs text-faint">
-          {syncing ? t.sync.syncing : errorText ? errorText : formatSyncedAt(lastSyncedAt, t.intl)}
+          {syncing ? t.sync.syncing : formatSyncedAt(lastSyncedAt, t.intl)}
         </div>
-        {errorText && !syncing ? (
-          <p className="mt-2 text-sm text-expense">{errorText}</p>
-        ) : null}
+        {errorText && !syncing ? <p className="mt-2 text-sm text-expense">{errorText}</p> : null}
       </div>
       <div className="flex flex-wrap gap-2">
         <button
@@ -109,7 +109,7 @@ function ConnectedCard({
             <button
               type="button"
               disabled={busy}
-              className="rounded-md bg-expense px-3 py-1.5 text-sm text-accent-ink disabled:opacity-40"
+              className="rounded-md bg-danger px-3 py-1.5 text-sm text-accent-ink disabled:opacity-40"
               onClick={() => {
                 setBusy(true)
                 void disconnect().finally(() => {
@@ -200,61 +200,72 @@ function ConnectForm() {
   return (
     <section className="flex flex-col gap-4">
       <h2 className="text-sm font-medium text-muted">{t.sync.title}</h2>
-      <p className="text-sm leading-relaxed text-muted">
-        {hosted ? t.sync.hostedHint : t.sync.connectHint}
-      </p>
-      {hosted ? null : (
-      <label className="block">
-        <span className="text-xs text-faint">{t.sync.serverUrl}</span>
-        <div className="mt-1 flex items-center rounded-md border border-line bg-page px-3 py-2 hover:bg-hover focus-within:border-accent">
-          <span className="shrink-0 text-sm text-faint">https://</span>
+      <form
+        className="flex flex-col gap-4"
+        onSubmit={(event) => {
+          event.preventDefault()
+          if (!busy) void submit()
+        }}
+      >
+        <p className="text-sm leading-relaxed text-muted">
+          {hosted ? t.sync.hostedHint : t.sync.connectHint}
+        </p>
+        {hosted ? null : (
+          <label className="block">
+            <span className="text-xs text-faint">{t.sync.serverUrl}</span>
+            <div className="mt-1 flex items-center rounded-md border border-line bg-page px-3 py-2 hover:bg-hover focus-within:border-accent">
+              <span className="shrink-0 text-sm text-faint">https://</span>
+              <input
+                value={serverUrl}
+                onChange={(event) => setServerUrl(stripServerScheme(event.target.value))}
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                className="min-w-0 flex-1 bg-transparent text-sm outline-none"
+              />
+            </div>
+          </label>
+        )}
+        <label className="block">
+          <span className="text-xs text-faint">{t.sync.targetKey}</span>
           <input
-            value={serverUrl}
-            onChange={(event) => setServerUrl(stripServerScheme(event.target.value))}
+            type="password"
+            value={targetKey}
+            onChange={(event) => setTargetKey(event.target.value)}
             autoCapitalize="none"
             autoCorrect="off"
             spellCheck={false}
-            className="min-w-0 flex-1 bg-transparent text-sm outline-none"
+            className={INPUT}
           />
+        </label>
+        <label className="block">
+          <span className="text-xs text-faint">{t.sync.userToken}</span>
+          <input
+            type="password"
+            value={userToken}
+            onChange={(event) => setUserToken(event.target.value)}
+            placeholder={t.sync.tokenPlaceholder(MIN_USER_TOKEN_LENGTH)}
+            autoCapitalize="none"
+            autoCorrect="off"
+            spellCheck={false}
+            className={INPUT}
+          />
+        </label>
+        {error ? (
+          <p role="alert" className="text-sm text-expense">
+            {error}
+          </p>
+        ) : null}
+        <div>
+          <button
+            type="submit"
+            disabled={busy}
+            className="rounded-md bg-accent px-3 py-1.5 text-sm text-accent-ink disabled:opacity-40"
+          >
+            {busy ? t.sync.connecting : t.sync.connect}
+          </button>
         </div>
-      </label>
-      )}
-      <label className="block">
-        <span className="text-xs text-faint">{t.sync.targetKey}</span>
-        <input
-          type="password"
-          value={targetKey}
-          onChange={(event) => setTargetKey(event.target.value)}
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-          className={INPUT}
-        />
-      </label>
-      <label className="block">
-        <span className="text-xs text-faint">{t.sync.userToken}</span>
-        <input
-          type="password"
-          value={userToken}
-          onChange={(event) => setUserToken(event.target.value)}
-          placeholder={t.sync.tokenPlaceholder(MIN_USER_TOKEN_LENGTH)}
-          autoCapitalize="none"
-          autoCorrect="off"
-          spellCheck={false}
-          className={INPUT}
-        />
-      </label>
-      {error ? <p className="text-sm text-expense">{error}</p> : null}
-      <div>
-        <button
-          type="button"
-          disabled={busy}
-          className="rounded-md bg-accent px-3 py-1.5 text-sm text-accent-ink disabled:opacity-40"
-          onClick={() => void submit()}
-        >
-          {busy ? t.sync.connecting : t.sync.connect}
-        </button>
-      </div>
+      </form>
       {pending ? (
         <MergeOverlay
           busy={busy}
@@ -263,7 +274,10 @@ function ConnectForm() {
             void finishConnect(pending.url, pending.connected, choice)
               .then(() => ensureBookIfEmpty())
               .then(() => setPending(null))
-              .catch((err) => setError(describeSyncError(err)))
+              .catch((err) => {
+                setPending(null)
+                setError(describeSyncError(err))
+              })
               .finally(() => setBusy(false))
           }}
           onClose={() => {
@@ -277,7 +291,7 @@ function ConnectForm() {
 
 const WIPE_WAIT_SECONDS = 10
 
-function WipeSection() {
+function WipeSection({ hosted }: { hosted: boolean }) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
 
@@ -290,13 +304,14 @@ function WipeSection() {
       >
         {t.settings.wipe}
       </button>
-      {open ? <WipeOverlay onClose={() => setOpen(false)} /> : null}
+      {open ? <WipeOverlay hosted={hosted} onClose={() => setOpen(false)} /> : null}
     </section>
   )
 }
 
-function WipeOverlay({ onClose }: { onClose: () => void }) {
+function WipeOverlay({ hosted, onClose }: { hosted: boolean; onClose: () => void }) {
   const { t } = useI18n()
+  const [failed, setFailed] = useState(false)
   const [left, setLeft] = useState(WIPE_WAIT_SECONDS)
   const [busy, setBusy] = useState(false)
 
@@ -310,9 +325,10 @@ function WipeOverlay({ onClose }: { onClose: () => void }) {
     if (left > 0 || busy) return
     setBusy(true)
     try {
-      await wipeAllLocalData()
+      await wipeAllLocalData(hosted)
       window.location.reload()
     } catch {
+      setFailed(true)
       setBusy(false)
     }
   }
@@ -326,7 +342,12 @@ function WipeOverlay({ onClose }: { onClose: () => void }) {
         >
           <h2 className="text-lg font-semibold text-expense">{t.settings.wipe}</h2>
           <p className="mt-1 text-sm leading-relaxed text-muted">{t.settings.wipeHint}</p>
-          <div className="mt-4 flex justify-end gap-1">
+          {failed && (
+            <p role="alert" className="text-sm text-expense">
+              {t.common.failed}
+            </p>
+          )}
+          <div className="mt-4 flex flex-wrap justify-end gap-1">
             <button
               type="button"
               disabled={busy}
@@ -338,7 +359,7 @@ function WipeOverlay({ onClose }: { onClose: () => void }) {
             <button
               type="button"
               disabled={left > 0 || busy}
-              className="rounded-md bg-expense px-3 py-1.5 text-sm text-accent-ink disabled:opacity-40"
+              className="rounded-md bg-danger px-3 py-1.5 text-sm text-accent-ink disabled:opacity-40"
               onClick={() => void confirm()}
             >
               {left > 0 ? t.settings.wipeWait(left) : busy ? t.common.loading : t.settings.wipeConfirm}

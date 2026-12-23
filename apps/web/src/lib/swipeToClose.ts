@@ -21,8 +21,6 @@ function canDismissFrom(target: EventTarget | null, root: HTMLElement): boolean 
 
 export function useSwipeToClose(close: () => void) {
   const sheetRef = useRef<HTMLDivElement>(null)
-  const closeRef = useRef(close)
-  closeRef.current = close
   const drag = useRef<{
     id: number
     startX: number
@@ -45,7 +43,8 @@ export function useSwipeToClose(close: () => void) {
   }
 
   function onPointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    if (event.button !== 0) return
+    if (event.button !== 0 || event.pointerType === 'mouse') return
+    if (event.target instanceof Element && event.target.closest('button,summary')) return
     if (isEditingField(event.target)) return
     const sheet = sheetRef.current
     if (!sheet || !canDismissFrom(event.target, sheet)) return
@@ -96,9 +95,10 @@ export function useSwipeToClose(close: () => void) {
       click.stopPropagation()
     }
     sheet.addEventListener('click', blockClick, { capture: true, once: true })
-    if (state.dy > THRESHOLD) {
+    window.setTimeout(() => sheet.removeEventListener('click', blockClick, true), 0)
+    if (event.type !== 'pointercancel' && state.dy > THRESHOLD) {
       resetStyle(true)
-      closeRef.current()
+      close()
       return
     }
     resetStyle(false)

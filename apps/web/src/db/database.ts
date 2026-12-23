@@ -1,12 +1,11 @@
 import type {
   Account,
   Book,
-  Category,
   Change,
-  Entry,
+  LegacyCategory,
+  LegacyEntry,
   Subscription,
   Tag,
-  TagKind,
 } from '@autobill/shared'
 import Dexie, { type EntityTable } from 'dexie'
 
@@ -23,12 +22,14 @@ export type SyncMeta = {
 export class AutoBillDB extends Dexie {
   books!: EntityTable<Book, 'id'>
   accounts!: EntityTable<Account, 'id'>
-  categories!: EntityTable<Category, 'id'>
+  // Historical sync still replays categories. Read through projectLedger
+  // instead of manufacturing changes on each device during an upgrade.
+  categories!: EntityTable<LegacyCategory, 'id'>
   tags!: EntityTable<Tag, 'id'>
-  entries!: EntityTable<Entry, 'id'>
+  entries!: EntityTable<LegacyEntry, 'id'>
   subscriptions!: EntityTable<Subscription, 'id'>
   changes!: EntityTable<Change, 'id'>
-  meta!: EntityTable<SyncMeta, 'key'>
+  meta!: EntityTable<SyncMeta | { key: 'skipLegacyImport' }, 'key'>
 
   constructor() {
     super('autobill')
@@ -39,31 +40,11 @@ export class AutoBillDB extends Dexie {
       entries: 'id, bookId, occurredAt, accountId, *tagIds, updatedAt',
       changes: 'id, bookId, createdAt, entity, entityId',
     })
-    this.version(2)
-      .stores({
-        books: 'id, updatedAt',
-        accounts: 'id, bookId, updatedAt',
-        tags: 'id, bookId, kind, name, updatedAt',
-        entries: 'id, bookId, occurredAt, accountId, *tagIds, updatedAt',
-        changes: 'id, bookId, createdAt, entity, entityId',
-      })
-      .upgrade(async (tx) => {
-        const tags = await tx.table('tags').toArray()
-        const entries = await tx.table('entries').toArray()
-        for (const tag of tags) {
-          if (tag.kind === 'expense' || tag.kind === 'income') continue
-          let expense = 0
-          let income = 0
-          for (const entry of entries) {
-            if (entry.deletedAt) continue
-            if (!entry.tagIds?.includes(tag.id)) continue
-            if (entry.type === 'income') income += 1
-            if (entry.type === 'expense') expense += 1
-          }
-          const kind: TagKind = income > expense ? 'income' : 'expense'
-          await tx.table('tags').put({ ...tag, kind })
-        }
-      })
+    // Keep the old schema versions for upgrades. The former v2 backfill
+    // of income/expense kinds is obsolete now that all tags are shared.
+    this.version(2).stores({
+      tags: 'id, bookId, kind, name, updatedAt',
+    })
     this.version(3).stores({
       books: 'id, updatedAt',
       accounts: 'id, bookId, updatedAt',
@@ -77,6 +58,9 @@ export class AutoBillDB extends Dexie {
     })
     this.version(5).stores({
       categories: 'id, bookId, parentId, kind, name, updatedAt',
+    })
+    this.version(6).stores({
+      tags: 'id, bookId, name, updatedAt',
     })
   }
 }
@@ -94,16 +78,19 @@ export async function migrateLegacyDb(): Promise<void> {
   try {
     const legacyName = await firstExistingDb()
     if (!legacyName) return
-    if ((await Dexie.exists('autobill')) && (await db.books.count()) > 0) return
     await db.open()
+    if ((await db.meta.get('skipLegacyImport')) || (await db.books.count())) return
     const legacy = await openLegacyDb(legacyName)
     try {
-      for (const name of Array.from(legacy.objectStoreNames)) {
-        const table = db.tables.find((item) => item.name === name)
-        if (!table) continue
-        const rows = await readAll(legacy, name)
-        if (rows.length > 0) await table.bulkPut(rows)
-      }
+      const tables = db.tables.filter((table) => legacy.objectStoreNames.contains(table.name))
+      const snapshots = await Promise.all(tables.map((table) => readAll(legacy, table.name)))
+      await db.transaction('rw', db.tables, async () => {
+        if ((await db.meta.get('skipLegacyImport')) || (await db.books.count())) return
+        for (const [index, table] of tables.entries()) {
+          if (snapshots[index].length) await table.bulkPut(snapshots[index])
+        }
+        await db.meta.put({ key: 'skipLegacyImport' })
+      })
     } finally {
       legacy.close()
     }

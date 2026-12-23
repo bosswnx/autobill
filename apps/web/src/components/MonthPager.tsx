@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useState } from 'react'
 import { useI18n } from '../i18n'
 import { formatMonthShort, formatMonthTitle, formatYearTitle, monthKey, shiftMonth } from '../lib/time'
 import { Overlay } from './Overlay'
@@ -25,14 +25,14 @@ function supportsNativeMonthInput(): boolean {
 export function MonthPager({ month, onChange }: Props) {
   const { t } = useI18n()
   const [open, setOpen] = useState(false)
-  const native = useMemo(supportsNativeMonthInput, [])
+  const [native] = useState(supportsNativeMonthInput)
   const currentMonth = monthKey()
 
   return (
     <div className="flex shrink-0 items-center gap-1">
       <button
         type="button"
-        className="flex size-7 items-center justify-center rounded text-lg text-muted transition-colors duration-150 hover:bg-hover"
+        className="flex h-9 w-8 items-center justify-center rounded text-lg text-muted transition-colors duration-150 hover:bg-hover"
         onClick={() => onChange(shiftMonth(month, -1))}
         aria-label={t.pickers.prevMonth}
       >
@@ -49,14 +49,14 @@ export function MonthPager({ month, onChange }: Props) {
       </button>
       <button
         type="button"
-        className="flex size-7 items-center justify-center rounded text-lg text-muted transition-colors duration-150 hover:bg-hover"
+        className="flex h-9 w-8 items-center justify-center rounded text-lg text-muted transition-colors duration-150 hover:bg-hover"
         onClick={() => onChange(shiftMonth(month, 1))}
         aria-label={t.pickers.nextMonth}
       >
         ›
       </button>
       {open && (
-        <Overlay captureBack={false} onClose={() => setOpen(false)} className="overlay-pad items-center">
+        <Overlay onClose={() => setOpen(false)} className="overlay-pad items-center">
           {(close) => (
             <MonthPickerPanel
               month={month}
@@ -90,7 +90,7 @@ function MonthPickerPanel({
   const isCurrent = picked === currentMonth
 
   return (
-    <div className="anim-panel w-full max-w-sm rounded-xl border border-line bg-page p-5">
+    <div data-overlay-scroll className="anim-panel max-h-full overflow-y-auto w-full max-w-sm rounded-xl border border-line bg-page p-5">
       <h2 className="text-lg font-semibold">{t.pickers.monthTitle}</h2>
       {native ? (
         <NativeMonthField value={picked} onPick={setPicked} />

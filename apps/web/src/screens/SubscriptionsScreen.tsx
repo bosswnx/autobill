@@ -5,6 +5,7 @@ import { TagChip } from '../components/TagChip'
 import { fireDueSubscriptions } from '../db/fireSubscriptions'
 import { useI18n } from '../i18n'
 import { entryTitle } from '../lib/entryTitle'
+import { displayTags } from '../lib/tagSuggestions'
 import { formatYuan } from '../lib/money'
 import { firstSortedTagName, sortByUsage } from '../lib/tags'
 import { formatCompactDate, formatMonthShort, toDateInput } from '../lib/time'
@@ -22,7 +23,7 @@ type Props = {
 export function SubscriptionsScreen({ book, tags, usage, subscriptions }: Props) {
   const { t } = useI18n()
   const [editing, setEditing] = useState<Subscription | null | 'new'>(null)
-  const tagMap = new Map(tags.map((tag) => [tag.id, tag]))
+  const tagMap = new Map(displayTags(tags).map((tag) => [tag.id, tag]))
 
   return (
     <div className="flex flex-col gap-4">
@@ -31,9 +32,10 @@ export function SubscriptionsScreen({ book, tags, usage, subscriptions }: Props)
           type="button"
           onClick={() => setEditing('new')}
           aria-label={t.sub.add}
-          className="flex size-8 items-center justify-center rounded-md bg-field text-muted transition-colors duration-150 hover:bg-field-hover hover:text-ink"
+          className="flex items-center gap-1.5 rounded-md bg-accent px-3 py-2 text-accent-ink hover:brightness-95"
         >
-          <Plus size={18} strokeWidth={1.75} />
+          <Plus size={16} strokeWidth={1.75} />
+          {t.sub.add}
         </button>
       </div>
 
@@ -62,7 +64,9 @@ export function SubscriptionsScreen({ book, tags, usage, subscriptions }: Props)
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
                     <span className="truncate text-base md:text-sm">{title}</span>
-                    {!sub.enabled ? <span className="shrink-0 text-xs text-faint">{t.sub.paused}</span> : null}
+                    {!sub.enabled ? (
+                      <span className="shrink-0 text-xs text-faint">{t.sub.paused}</span>
+                    ) : null}
                   </div>
                   {subTags.length > 0 && (
                     <div className="mt-1 flex flex-wrap gap-1">
@@ -82,8 +86,8 @@ export function SubscriptionsScreen({ book, tags, usage, subscriptions }: Props)
                   }`}
                 >
                   {sub.type === 'income'
-                    ? formatYuan(sub.amountCents, { sign: 'always' })
-                    : formatYuan(-sub.amountCents)}
+                    ? formatYuan(sub.amountCents, { sign: 'always', currency: sub.currency })
+                    : formatYuan(-sub.amountCents, { currency: sub.currency })}
                 </div>
               </button>
             )
@@ -122,7 +126,8 @@ function timeSlotLabel(slot: TimeSlot, t: ReturnType<typeof useI18n>['t']): stri
   const time = hhmm(slot.hour, slot.minute)
   const prefix =
     slot.cadence === 'yearly' ? t.sub.yearly : slot.cadence === 'weekly' ? t.sub.weekly : t.sub.monthly
-  if (slot.cadence === 'yearly') return `${prefix} ${t.sub.monthDayLabel(formatMonthShort(slot.month), slot.day)} ${time}`
+  if (slot.cadence === 'yearly')
+    return `${prefix} ${t.sub.monthDayLabel(formatMonthShort(slot.month), slot.day)} ${time}`
   if (slot.cadence === 'weekly') return `${prefix} ${t.sub.weekdayName(slot.day)} ${time}`
   if (slot.fromEnd) return `${prefix} ${t.sub.lastNthDay(slot.day)} ${time}`
   return `${prefix} ${t.sub.nthDay(slot.day)} ${time}`

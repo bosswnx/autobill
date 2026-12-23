@@ -141,3 +141,16 @@ function sameDay(a: Date, b: Date): boolean {
     a.getDate() === b.getDate()
   )
 }
+
+const CALENDAR_WEEKS = 5
+const CALENDAR_CELL = 34
+const CALENDAR_GAP = 4
+
+export function calendarGridStyle(firstWeekday: number, days: number) {
+  const rows = Math.max(1, Math.ceil((firstWeekday + days) / 7))
+  return {
+    height: CALENDAR_WEEKS * CALENDAR_CELL + (CALENDAR_WEEKS - 1) * CALENDAR_GAP,
+    gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))`,
+    rowGap: CALENDAR_GAP,
+  }
+}

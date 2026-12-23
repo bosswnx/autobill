@@ -11,6 +11,10 @@ export function resolveAgent(header: string | undefined): Agent | undefined {
   const token = header.slice('Bearer '.length).trim()
   if (!token) return undefined
   const device = findDeviceByTokenHash(hashSecret(token))
-  if (!device) return undefined
-  return { spaceId: device.space_id, deviceKey: device.device_id }
+  if (device?.scope !== 'assistant') return undefined
+  return {
+    spaceId: device.space_id,
+    deviceKey: device.device_id,
+    credentialKey: hashSecret('autobill-correction:' + device.token_hash),
+  }
 }

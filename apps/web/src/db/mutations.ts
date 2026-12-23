@@ -1,355 +1,249 @@
 import type {
   Book,
-  Category,
   Change,
-  EntityType,
   Entry,
-  EntryType,
   Subscription,
   SubscriptionCadence,
   SubscriptionTime,
+  Syncable,
   Tag,
-  TagKind,
 } from '@autobill/shared'
 import { TAG_COLOR_PALETTE } from '@autobill/shared'
 import { db } from './database'
+import { readEntry, readLedger, tagBookId } from './projection'
 import { deviceId, nid } from '../lib/id'
+import { summarizeEntries } from '../lib/stats'
+import { migrateSmartViews } from '../lib/tags'
 import { nowIso } from '../lib/time'
 import { requestSync } from '../sync/engine'
 
-async function appendChange(
-  bookId: string,
-  entity: EntityType,
-  entityId: string,
-  rev: number,
-  payload: unknown,
-): Promise<void> {
+// Keep the row and its change in one transaction, including multi-row edits.
+// Schedule sync only after commit so another tab never sees a partial merge.
+async function mutate<T>(operation: () => Promise<T>): Promise<T> {
+  const result = await db.transaction(
+    'rw',
+    [db.books, db.tags, db.categories, db.entries, db.subscriptions, db.changes],
+    operation,
+  )
+  requestSync()
+  return result
+}
+
+type Rows = { book: Book; tag: Tag; entry: Entry; subscription: Subscription }
+
+const tables: { [K in keyof Rows]: { put(row: Rows[K]): Promise<unknown> } } = {
+  book: db.books,
+  tag: db.tags,
+  entry: db.entries,
+  subscription: db.subscriptions,
+}
+
+async function save<K extends keyof Rows>(entity: K, payload: Rows[K]): Promise<Rows[K]> {
+  await tables[entity].put(payload)
   const change: Change = {
     id: nid(),
-    bookId,
+    bookId: 'bookId' in payload ? payload.bookId : payload.id,
     entity,
-    entityId,
-    rev,
+    entityId: payload.id,
+    rev: payload.rev,
     payload,
     deviceId: deviceId(),
     createdAt: nowIso(),
     seq: null,
   }
   await db.changes.add(change)
-  requestSync()
+  return payload
 }
 
-export async function createBook(name: string, currency = 'CNY'): Promise<Book> {
+function initial(id = nid()): Syncable {
   const now = nowIso()
-  const book: Book = {
-    id: nid(),
-    name,
-    currency,
-    openingBalanceCents: 0,
-    rev: 1,
-    createdAt: now,
-    updatedAt: now,
-    deletedAt: null,
-  }
-  await db.books.add(book)
-  await appendChange(book.id, 'book', book.id, book.rev, book)
-  return book
+  return { id, rev: 1, createdAt: now, updatedAt: now, deletedAt: null }
 }
 
-export async function updateBook(
+function revise<T extends Syncable>(current: T, patch: Partial<NoInfer<T>>): T {
+  const now = nowIso()
+  return {
+    ...current,
+    ...patch,
+    rev: current.rev + 1,
+    // Preserve LWW order if a previous device had a clock ahead of ours.
+    updatedAt: current.updatedAt > now ? current.updatedAt : now,
+  }
+}
+
+export function createBook(name: string, currency = 'CNY'): Promise<Book> {
+  return mutate(() => save('book', { ...initial(), name, currency, openingBalanceCents: 0 }))
+}
+
+export function updateBook(
   id: string,
   patch: Partial<Pick<Book, 'name' | 'openingBalanceCents'>>,
 ): Promise<void> {
-  const current = await db.books.get(id)
-  if (!current) return
-  const next: Book = {
-    ...current,
-    openingBalanceCents: current.openingBalanceCents ?? 0,
-    ...patch,
-    rev: current.rev + 1,
-    updatedAt: nowIso(),
-  }
-  await db.books.put(next)
-  await appendChange(next.id, 'book', next.id, next.rev, next)
+  return mutate(async () => {
+    const current = await db.books.get(id)
+    if (!current || current.deletedAt) return
+    await save('book', revise(current, patch))
+  })
 }
 
-export async function setSavings(bookId: string, currentCents: number): Promise<void> {
-  const rows = (await db.entries.where('bookId').equals(bookId).toArray()).filter(
-    (entry) => !entry.deletedAt,
-  )
-  let net = 0
-  for (const entry of rows) {
-    if (entry.type === 'income') net += entry.amountCents
-    if (entry.type === 'expense') net -= entry.amountCents
-  }
-  await updateBook(bookId, { openingBalanceCents: currentCents - net })
+export function setSavings(bookId: string, currentCents: number): Promise<void> {
+  return mutate(async () => {
+    const book = await db.books.get(bookId)
+    if (!book || book.deletedAt) return
+    const rows = await db.entries.where('bookId').equals(bookId).toArray()
+    const { net } = summarizeEntries(rows.filter((entry) => !entry.deletedAt), book.currency)
+    await save('book', revise(book, { openingBalanceCents: currentCents - net }))
+  })
 }
 
-export async function createTag(
+function validateLinks(tags: Tag[], ids: string[], current?: Tag) {
+  for (const id of ids) {
+    if (id === current?.id) throw new Error('a tag cannot link to itself')
+    if (tags.find((tag) => tag.id === id)?.archived && !current?.linkedTagIds?.includes(id)) {
+      throw new Error('tag is archived')
+    }
+  }
+  return ids
+}
+
+export function createTag(
   bookId: string,
   name: string,
   color?: string,
   icon?: string | null,
-  kind: TagKind = 'expense',
+  linkedTagIds: string[] = [],
 ): Promise<Tag> {
-  const existing = await db.tags
-    .where('bookId')
-    .equals(bookId)
-    .filter((tag) => !tag.deletedAt && tag.name === name && tag.kind === kind)
-    .first()
-  if (existing) return existing
+  return mutate(async () => {
+    const { tags, resolveTagIds } = await readLedger(bookId, [])
+    const label = name.trim()
+    if (!label) throw new Error('tag name is required')
+    const existing = tags.filter((tag) => tag.name.toLowerCase() === label.toLowerCase())
+    if (existing.length > 1 || existing[0]?.archived) throw new Error('tag name already exists')
+    if (existing.length) return existing[0]
 
-  const used = new Set(
-    (await db.tags.where('bookId').equals(bookId).toArray())
-      .filter((tag) => !tag.deletedAt)
-      .map((tag) => tag.color),
-  )
-  const picked =
-    color ?? TAG_COLOR_PALETTE.find((item) => !used.has(item)) ?? TAG_COLOR_PALETTE[0]
-  const now = nowIso()
-  const tag: Tag = {
-    id: nid(),
-    bookId,
-    kind,
-    name,
-    color: picked,
-    icon: icon ?? null,
-    rev: 1,
-    createdAt: now,
-    updatedAt: now,
-    deletedAt: null,
-  }
-  await db.tags.add(tag)
-  await appendChange(bookId, 'tag', tag.id, tag.rev, tag)
-  return tag
-}
-
-export async function updateTag(
-  id: string,
-  patch: Partial<Pick<Tag, 'name' | 'color' | 'icon'>>,
-): Promise<void> {
-  const current = await db.tags.get(id)
-  if (!current) return
-  const next: Tag = {
-    ...current,
-    ...patch,
-    rev: current.rev + 1,
-    updatedAt: nowIso(),
-  }
-  await db.tags.put(next)
-  await appendChange(next.bookId, 'tag', next.id, next.rev, next)
-}
-
-export async function deleteTag(id: string, opts?: { withEntries?: boolean }): Promise<void> {
-  const current = await db.tags.get(id)
-  if (!current) return
-  const now = nowIso()
-  const tagged = opts?.withEntries
-    ? (await db.entries.where('bookId').equals(current.bookId).toArray()).filter(
-        (entry) => !entry.deletedAt && entry.tagIds.includes(id),
-      )
-    : []
-
-  await db.transaction('rw', db.tags, db.entries, db.changes, async () => {
-    const next: Tag = {
-      ...current,
-      deletedAt: now,
-      rev: current.rev + 1,
-      updatedAt: now,
-    }
-    await db.tags.put(next)
-    await appendChange(next.bookId, 'tag', next.id, next.rev, next)
-
-    for (const entry of tagged) {
-      const deleted: Entry = {
-        ...entry,
-        deletedAt: now,
-        rev: entry.rev + 1,
-        updatedAt: now,
-      }
-      await db.entries.put(deleted)
-      await appendChange(deleted.bookId, 'entry', deleted.id, deleted.rev, deleted)
-    }
+    const used = new Set(tags.map((tag) => tag.color))
+    return save('tag', {
+      ...initial(),
+      bookId,
+      name: label,
+      color: color ?? TAG_COLOR_PALETTE.find((item) => !used.has(item)) ?? TAG_COLOR_PALETTE[0],
+      icon: icon ?? null,
+      linkedTagIds: validateLinks(tags, resolveTagIds(linkedTagIds)),
+    })
   })
 }
 
-export type CategoryDraft = {
-  name: string
-  kind?: TagKind
-  parentId?: string | null
-  color?: string
-  icon?: string | null
-}
-
-export async function createCategory(bookId: string, draft: CategoryDraft): Promise<Category> {
-  const kind: TagKind = draft.kind === 'income' ? 'income' : 'expense'
-  const parentId = draft.parentId ?? null
-  const name = draft.name.trim()
-  if (!name) throw new Error('category name is required')
-
-  if (parentId) {
-    const parent = await db.categories.get(parentId)
-    if (!parent || parent.deletedAt) throw new Error('parent category not found')
-    if (parent.parentId) throw new Error('categories support only two levels')
-    if (parent.kind !== kind) throw new Error('parent category kind mismatch')
-  }
-
-  const existing = await db.categories
-    .where('bookId')
-    .equals(bookId)
-    .filter(
-      (category) =>
-        !category.deletedAt &&
-        category.parentId === parentId &&
-        category.kind === kind &&
-        category.name === name,
-    )
-    .first()
-  if (existing) return existing
-
-  const used = new Set(
-    (await db.categories.where('bookId').equals(bookId).toArray())
-      .filter((category) => !category.deletedAt)
-      .map((category) => category.color),
-  )
-  const color =
-    draft.color ?? TAG_COLOR_PALETTE.find((item) => !used.has(item)) ?? TAG_COLOR_PALETTE[0]
-  const now = nowIso()
-  const category: Category = {
-    id: nid(),
-    bookId,
-    kind,
-    name,
-    parentId,
-    color,
-    icon: draft.icon ?? null,
-    rev: 1,
-    createdAt: now,
-    updatedAt: now,
-    deletedAt: null,
-  }
-  await db.categories.add(category)
-  await appendChange(bookId, 'category', category.id, category.rev, category)
-  return category
-}
-
-export async function updateCategory(
+export function updateTag(
   id: string,
-  patch: Partial<Pick<Category, 'name' | 'color' | 'icon'>>,
+  patch: Partial<Pick<Tag, 'name' | 'color' | 'icon' | 'archived' | 'linkedTagIds'>>,
 ): Promise<void> {
-  const current = await db.categories.get(id)
-  if (!current) return
-  const next: Category = {
-    ...current,
-    ...patch,
-    name: patch.name === undefined ? current.name : patch.name.trim(),
-    rev: current.rev + 1,
-    updatedAt: nowIso(),
-  }
-  await db.categories.put(next)
-  await appendChange(next.bookId, 'category', next.id, next.rev, next)
-}
-
-export async function deleteCategory(
-  id: string,
-  opts?: { withEntries?: boolean },
-): Promise<void> {
-  const current = await db.categories.get(id)
-  if (!current) return
-  const children = (await db.categories.where('bookId').equals(current.bookId).toArray()).filter(
-    (category) => !category.deletedAt && category.parentId === id,
-  )
-  const ids = new Set([id, ...children.map((category) => category.id)])
-  const affected = (await db.entries.where('bookId').equals(current.bookId).toArray()).filter(
-    (entry) => !entry.deletedAt && entry.categoryId !== null && ids.has(entry.categoryId),
-  )
-  const now = nowIso()
-
-  await db.transaction('rw', db.categories, db.entries, db.changes, async () => {
-    for (const category of [current, ...children]) {
-      const next: Category = {
-        ...category,
-        deletedAt: now,
-        rev: category.rev + 1,
-        updatedAt: now,
-      }
-      await db.categories.put(next)
-      await appendChange(next.bookId, 'category', next.id, next.rev, next)
+  return mutate(async () => {
+    const bookId = await tagBookId(id)
+    if (!bookId) return
+    const { tags, resolveTagIds } = await readLedger(bookId, [])
+    const current = tags.find((tag) => tag.id === id)
+    if (!current) return
+    const name = patch.name?.trim() ?? current.name
+    if (!name) throw new Error('tag name is required')
+    if (
+      name !== current.name &&
+      tags.some((tag) => tag.id !== id && tag.name.toLowerCase() === name.toLowerCase())
+    ) {
+      throw new Error('tag name already exists')
     }
-    for (const entry of affected) {
-      const next: Entry = opts?.withEntries
-        ? { ...entry, deletedAt: now, rev: entry.rev + 1, updatedAt: now }
-        : { ...entry, categoryId: null, rev: entry.rev + 1, updatedAt: now }
-      await db.entries.put(next)
-      await appendChange(next.bookId, 'entry', next.id, next.rev, next)
-    }
+    const linkedTagIds =
+      patch.linkedTagIds === undefined
+        ? current.linkedTagIds
+        : validateLinks(tags, resolveTagIds(patch.linkedTagIds), current)
+    await save('tag', revise(current, { ...patch, name, linkedTagIds }))
   })
 }
 
-export type EntryDraft = {
-  id?: string
-  bookId: string
-  type: EntryType
-  amountCents: number
-  currency: string
-  accountId: string
-  toAccountId: string | null
-  categoryId: string | null
-  tagIds: string[]
-  note: string
-  remark: string
-  occurredAt: string
+export function deleteTag(id: string): Promise<void> {
+  return replaceTag(id)
 }
 
-export async function createEntry(draft: EntryDraft): Promise<Entry> {
-  const { id: requestedId, ...rest } = draft
-  if (requestedId) {
-    const existing = await db.entries.get(requestedId)
-    if (existing) return existing
-  }
-  const now = nowIso()
-  const entry: Entry = {
-    id: requestedId ?? nid(),
-    ...rest,
-    rev: 1,
-    createdAt: now,
-    updatedAt: now,
-    deletedAt: null,
-  }
-  await db.entries.add(entry)
-  await appendChange(entry.bookId, 'entry', entry.id, entry.rev, entry)
-  return entry
+export function mergeTags(sourceId: string, targetId: string): Promise<void> {
+  return replaceTag(sourceId, targetId)
 }
 
-export async function updateEntry(id: string, draft: Omit<EntryDraft, 'bookId' | 'id'>): Promise<void> {
-  const current = await db.entries.get(id)
-  if (!current) return
-  const next: Entry = {
-    ...current,
-    ...draft,
-    rev: current.rev + 1,
-    updatedAt: nowIso(),
-  }
-  await db.entries.put(next)
-  await appendChange(next.bookId, 'entry', next.id, next.rev, next)
+async function replaceTag(sourceId: string, targetId?: string): Promise<void> {
+  const changedBook = await mutate(async () => {
+    const bookId = await tagBookId(sourceId)
+    if (!bookId) return
+    const { tags, entries, resolveTagIds } = await readLedger(bookId)
+    const source = tags.find((tag) => tag.id === sourceId)
+    if (!source) return
+    const target = tags.find((tag) => tag.id === targetId)
+    if (targetId !== undefined && (!target || target.archived || targetId === sourceId)) {
+      throw new Error('invalid merge target')
+    }
+
+    const replace = (ids: string[]) => [
+      ...new Set(ids.flatMap((id) => (id !== sourceId ? [id] : target ? [target.id] : []))),
+    ]
+    for (const entry of entries) {
+      if (!entry.tagIds.includes(sourceId)) continue
+      await save('entry', revise(entry, { tagIds: replace(entry.tagIds) }))
+    }
+    const subscriptions = await db.subscriptions.where('bookId').equals(bookId).toArray()
+    for (const sub of subscriptions) {
+      if (sub.deletedAt) continue
+      const ids = resolveTagIds(sub.tagIds)
+      if (ids.includes(sourceId)) await save('subscription', revise(sub, { tagIds: replace(ids) }))
+    }
+    for (const tag of tags) {
+      if (tag.id === sourceId) continue
+      const links = tag.linkedTagIds ?? []
+      const inherited = tag.id === targetId ? (source.linkedTagIds ?? []) : []
+      if (!links.includes(sourceId) && !inherited.length) continue
+      const linkedTagIds = replace([...links, ...inherited]).filter((id) => id !== tag.id)
+      await save('tag', revise(tag, { linkedTagIds }))
+    }
+    // A tombstone also shadows a tag projected from a legacy category.
+    await save('tag', revise(source, { deletedAt: nowIso(), mergedIntoId: targetId }))
+    return bookId
+  })
+  if (changedBook && targetId) migrateSmartViews(changedBook, sourceId, targetId)
 }
 
-export async function deleteEntry(id: string): Promise<void> {
-  const current = await db.entries.get(id)
-  if (!current) return
-  const next: Entry = {
-    ...current,
-    deletedAt: nowIso(),
-    rev: current.rev + 1,
-    updatedAt: nowIso(),
-  }
-  await db.entries.put(next)
-  await appendChange(next.bookId, 'entry', next.id, next.rev, next)
+export type EntryDraft = Omit<Entry, keyof Syncable> & { id?: string }
+
+export function createEntry(draft: EntryDraft): Promise<Entry> {
+  return mutate(async () => {
+    if (draft.id) {
+      // Recurrences have deterministic ids. Never resurrect a deleted one.
+      const existing = await db.entries.get(draft.id)
+      if (existing) return existing
+    }
+    const { resolveTagIds } = await readLedger(draft.bookId, [])
+    return save('entry', {
+      ...draft,
+      ...initial(draft.id),
+      tagIds: resolveTagIds(draft.tagIds),
+    })
+  })
+}
+
+export function updateEntry(id: string, draft: Omit<EntryDraft, 'bookId' | 'id'>): Promise<void> {
+  return mutate(async () => {
+    const row = await db.entries.get(id)
+    if (!row || row.deletedAt) return
+    const { entries, resolveTagIds } = await readLedger(row.bookId, [row])
+    await save('entry', revise(entries[0], { ...draft, tagIds: resolveTagIds(draft.tagIds) }))
+  })
+}
+
+export function deleteEntry(id: string): Promise<void> {
+  return mutate(async () => {
+    const current = await readEntry(id)
+    if (current) await save('entry', revise(current, { deletedAt: nowIso() }))
+  })
 }
 
 export type SubscriptionDraft = {
   bookId: string
-  type: Exclude<EntryType, 'transfer'>
+  type: Subscription['type']
   amountCents: number
   currency: string
   tagIds: string[]
@@ -381,7 +275,8 @@ function clampSlot(slot: SubscriptionDraft['times'][number], fallback?: Subscrip
 
 function clampTimes(times: SubscriptionDraft['times'], fallback?: SubscriptionCadence) {
   const slots = times.map((slot) => clampSlot(slot, fallback))
-  const first = slots[0] ?? clampSlot({ id: '', month: 1, day: 1, fromEnd: false, hour: 0, minute: 0 }, fallback)
+  const first =
+    slots[0] ?? clampSlot({ id: '', month: 1, day: 1, fromEnd: false, hour: 0, minute: 0 }, fallback)
   return {
     cadence: first.cadence,
     times: slots,
@@ -391,60 +286,6 @@ function clampTimes(times: SubscriptionDraft['times'], fallback?: SubscriptionCa
     hour: first.hour,
     minute: first.minute,
   }
-}
-
-export async function createSubscription(draft: SubscriptionDraft): Promise<Subscription> {
-  const now = nowIso()
-  const recurrence = clampTimes(draft.times)
-  const subscription: Subscription = {
-    id: nid(),
-    bookId: draft.bookId,
-    type: draft.type === 'income' ? 'income' : 'expense',
-    amountCents: draft.amountCents,
-    currency: draft.currency,
-    tagIds: draft.tagIds,
-    note: draft.note,
-    ...recurrence,
-    enabled: draft.enabled,
-    startsAt: now,
-    rev: 1,
-    createdAt: now,
-    updatedAt: now,
-    deletedAt: null,
-  }
-  await db.subscriptions.add(subscription)
-  await appendChange(subscription.bookId, 'subscription', subscription.id, subscription.rev, subscription)
-  return subscription
-}
-
-export async function updateSubscription(
-  id: string,
-  patch: Partial<Omit<SubscriptionDraft, 'bookId'>>,
-): Promise<void> {
-  const current = await db.subscriptions.get(id)
-  if (!current) return
-  const now = nowIso()
-  const mergedTimes = patch.times ?? current.times
-  const recurrence = clampTimes(mergedTimes?.length ? mergedTimes : timesFallback(current), current.cadence)
-  const merged = {
-    type: patch.type ?? current.type,
-    amountCents: patch.amountCents ?? current.amountCents,
-    currency: patch.currency ?? current.currency,
-    tagIds: patch.tagIds ?? current.tagIds,
-    note: patch.note ?? current.note,
-    enabled: patch.enabled ?? current.enabled,
-  }
-  const enabling = merged.enabled && !current.enabled
-  const next: Subscription = {
-    ...current,
-    ...merged,
-    ...recurrence,
-    startsAt: enabling ? now : current.startsAt,
-    rev: current.rev + 1,
-    updatedAt: now,
-  }
-  await db.subscriptions.put(next)
-  await appendChange(next.bookId, 'subscription', next.id, next.rev, next)
 }
 
 function timesFallback(current: Subscription): SubscriptionDraft['times'] {
@@ -461,16 +302,46 @@ function timesFallback(current: Subscription): SubscriptionDraft['times'] {
   ]
 }
 
-export async function deleteSubscription(id: string): Promise<void> {
-  const current = await db.subscriptions.get(id)
-  if (!current) return
-  const now = nowIso()
-  const next: Subscription = {
-    ...current,
-    deletedAt: now,
-    rev: current.rev + 1,
-    updatedAt: now,
-  }
-  await db.subscriptions.put(next)
-  await appendChange(next.bookId, 'subscription', next.id, next.rev, next)
+export function createSubscription(draft: SubscriptionDraft): Promise<Subscription> {
+  return mutate(async () => {
+    const { resolveTagIds } = await readLedger(draft.bookId, [])
+    const meta = initial()
+    return save('subscription', {
+      ...draft,
+      ...meta,
+      ...clampTimes(draft.times),
+      tagIds: resolveTagIds(draft.tagIds),
+      startsAt: meta.createdAt,
+    })
+  })
+}
+
+export function updateSubscription(
+  id: string,
+  patch: Partial<Omit<SubscriptionDraft, 'bookId'>>,
+): Promise<void> {
+  return mutate(async () => {
+    const current = await db.subscriptions.get(id)
+    if (!current || current.deletedAt) return
+    const { resolveTagIds } = await readLedger(current.bookId, [])
+    const times = patch.times ?? current.times
+    const recurrence = clampTimes(times?.length ? times : timesFallback(current), current.cadence)
+    await save(
+      'subscription',
+      revise(current, {
+        ...patch,
+        ...recurrence,
+        tagIds: resolveTagIds(patch.tagIds ?? current.tagIds),
+        startsAt: patch.enabled && !current.enabled ? nowIso() : current.startsAt,
+      }),
+    )
+  })
+}
+
+export function deleteSubscription(id: string): Promise<void> {
+  return mutate(async () => {
+    const current = await db.subscriptions.get(id)
+    if (!current || current.deletedAt) return
+    await save('subscription', revise(current, { deletedAt: nowIso() }))
+  })
 }

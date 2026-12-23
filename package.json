@@ -14,11 +14,7 @@
     "mcp": "npm run mcp -w @autobill/server",
     "mcp:token": "npm run mcp:token -w @autobill/server",
     "serve": "npm run build && npm run server:start",
-    "ios": "npm run ios -w @autobill/web",
-    "ios:live": "npm run ios:live -w @autobill/web",
-    "android": "npm run android -w @autobill/web",
-    "android:live": "npm run android:live -w @autobill/web",
-    "macos": "npm run macos -w @autobill/web",
-    "macos:build": "npm run macos:build -w @autobill/web"
+    "test": "tsx --test packages/shared/test/*.test.ts apps/web/test/*.test.ts apps/server/test/*.test.ts",
+    "check": "tsc -p apps/server/tsconfig.json --noEmit && npm run build && npm run lint -w @autobill/web"
   }
 }

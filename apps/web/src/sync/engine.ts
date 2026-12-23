@@ -1,16 +1,10 @@
 import type { ConnectResponse, MergeChoice } from '@autobill/shared'
 import { MAX_CHANGES_PER_SYNC } from '@autobill/shared'
-import { Capacitor } from '@capacitor/core'
-import { db } from '../db/database'
+import { db, type SyncMeta } from '../db/database'
+import { fireDueSubscriptions } from '../db/fireSubscriptions'
 import { deviceId } from '../lib/id'
-import { isTauri } from '../lib/runtime'
 import { nowIso } from '../lib/time'
-import {
-  connect as apiConnect,
-  replaceRemote,
-  SyncApiError,
-  syncPullPush,
-} from './api'
+import { connect as apiConnect, replaceRemote, SyncApiError, syncPullPush } from './api'
 import { applyChange, clearLedger, clearSeqs, rebindLocalToBook, stripSeq, unsyncedChanges } from './apply'
 import { clearSession, getSession, saveSession } from './session'
 
@@ -45,19 +39,6 @@ function setUi(patch: Partial<SyncUi>): void {
   for (const listener of listeners) listener()
 }
 
-export function deviceName(): string {
-  if (Capacitor.isNativePlatform()) {
-    return Capacitor.getPlatform() === 'ios' ? 'iOS' : 'Android'
-  }
-  if (isTauri()) {
-    if (/Mac/i.test(navigator.userAgent)) return 'macOS'
-    if (/Windows/i.test(navigator.userAgent)) return 'Windows'
-    if (/Linux/i.test(navigator.userAgent)) return 'Linux'
-    return '桌面'
-  }
-  return '浏览器'
-}
-
 export async function connectToServer(input: {
   serverUrl: string
   targetKey: string
@@ -67,7 +48,7 @@ export async function connectToServer(input: {
     targetKey: input.targetKey,
     userToken: input.userToken,
     deviceId: deviceId(),
-    deviceName: deviceName(),
+    deviceName: '浏览器',
   })
 }
 
@@ -76,30 +57,33 @@ export async function finishConnect(
   connected: ConnectResponse,
   choice: MergeChoice | null,
 ): Promise<void> {
-  await saveSession({
+  const session: SyncMeta = {
+    key: 'sync',
     serverUrl,
     spaceId: connected.spaceId,
     deviceToken: connected.deviceToken,
     cursor: null,
     lastSyncedAt: null,
     lastError: null,
-  })
+  }
 
-  if (choice === 'cloud') {
-    await installFromCloud(serverUrl, connected.deviceToken)
+  // A pending sync timer must not upload the local book while the user
+  // waits for an explicitly chosen cloud copy or an initial download.
+  if (choice === 'cloud' || (choice === null && connected.hasCloudData)) {
+    await installFromCloud(session, choice === 'cloud')
     return
   }
 
   if (choice === 'local') {
     await replaceRemote(serverUrl, connected.deviceToken)
     await clearSeqs()
-    await saveSession({ cursor: null })
   }
 
   if (choice === 'both' && connected.cloudBookId) {
     await rebindLocalToBook(connected.cloudBookId)
   }
 
+  await saveSession(session)
   await runSync()
 }
 
@@ -116,13 +100,12 @@ export function requestSync(): void {
 }
 
 export async function runSync(): Promise<void> {
+  const session = await getSession()
+  if (!session?.deviceToken) return
   if (running) {
     queued = true
     return
   }
-  const session = await getSession()
-  if (!session?.deviceToken) return
-
   running = true
   setUi({ syncing: true })
   try {
@@ -134,10 +117,9 @@ export async function runSync(): Promise<void> {
       changes: outgoing.map(stripSeq),
     })
 
-    await db.transaction(
-      'rw',
-      [db.books, db.categories, db.tags, db.entries, db.accounts, db.subscriptions, db.changes],
-      async () => {
+    const installed = await db.transaction('rw', db.tables, async () => {
+      // Discard a late response after a local wipe, logout or account switch.
+      if ((await getSession())?.deviceToken !== session.deviceToken) return false
       for (const change of response.changes) {
         await applyChange(change)
       }
@@ -145,23 +127,28 @@ export async function runSync(): Promise<void> {
         const current = await db.changes.get(item.id)
         if (current) await db.changes.put({ ...current, seq: item.seq })
       }
+      await saveSession({
+        cursor: response.cursor,
+        lastSyncedAt: nowIso(),
+        lastError: null,
+      })
+      return true
     })
-
-    await saveSession({
-      cursor: response.cursor,
-      lastSyncedAt: nowIso(),
-      lastError: null,
-    })
+    if (!installed) return
     setUi({ lastError: null })
     if (allOutgoing.length > outgoing.length) queued = true
-    void import('../db/fireSubscriptions').then((mod) => mod.fireDueSubscriptions())
+    void fireDueSubscriptions()
   } catch (error) {
     const code = error instanceof SyncApiError ? error.code : 'failed'
-    await saveSession({ lastError: code }).catch(() => undefined)
-    setUi({ lastError: code })
-    if (error instanceof SyncApiError && error.code === 'unauthorized') {
-      await clearSession()
-    }
+    const active = await db
+      .transaction('rw', db.meta, async () => {
+        if ((await getSession())?.deviceToken !== session.deviceToken) return false
+        if (code === 'unauthorized') await clearSession()
+        else await saveSession({ lastError: code })
+        return true
+      })
+      .catch(() => true)
+    if (active) setUi({ lastError: code })
   } finally {
     running = false
     setUi({ syncing: false })
@@ -172,26 +159,20 @@ export async function runSync(): Promise<void> {
   }
 }
 
-async function installFromCloud(serverUrl: string, token: string): Promise<void> {
-  const response = await syncPullPush(serverUrl, token, {
+async function installFromCloud(session: SyncMeta, replaceLocal: boolean): Promise<void> {
+  const response = await syncPullPush(session.serverUrl, session.deviceToken, {
     cursor: null,
     deviceId: deviceId(),
     changes: [],
   })
-  await db.transaction(
-    'rw',
-    [db.books, db.categories, db.tags, db.entries, db.accounts, db.subscriptions, db.changes],
-    async () => {
-    await clearLedger()
+  await db.transaction('rw', db.tables, async () => {
+    if (replaceLocal) await clearLedger()
     for (const change of response.changes) {
       await applyChange(change)
     }
+    await saveSession({ ...session, cursor: response.cursor, lastSyncedAt: nowIso() })
   })
-  await saveSession({
-    cursor: response.cursor,
-    lastSyncedAt: nowIso(),
-    lastError: null,
-  })
+  setUi({ lastError: null })
 }
 
 export function initSync(): void {

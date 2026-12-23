@@ -1,24 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { tapHaptic } from '../lib/haptic'
 import { useI18n } from '../i18n'
-import { daysInMonth, formatMonthYear, nowIso, toDateInput, toTimeInput } from '../lib/time'
+import { calendarGridStyle, daysInMonth, formatMonthYear, nowIso, toDateInput, toTimeInput } from '../lib/time'
 import { Overlay } from './Overlay'
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0')
-}
-
-const CALENDAR_WEEKS = 5
-const CALENDAR_CELL = 34
-const CALENDAR_GAP = 4
-
-export function calendarGridStyle(firstWeekday: number, days: number) {
-  const rows = Math.max(1, Math.ceil((firstWeekday + days) / 7))
-  return {
-    height: CALENDAR_WEEKS * CALENDAR_CELL + (CALENDAR_WEEKS - 1) * CALENDAR_GAP,
-    gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))`,
-    rowGap: CALENDAR_GAP,
-  }
 }
 
 function pickerShortcutClass(active: boolean): string {
@@ -60,7 +47,7 @@ export function CompactPicker({
     <>
       <button
         type="button"
-        aria-label={ariaLabel}
+        aria-label={ariaLabel + " " + display}
         aria-expanded={open}
         aria-haspopup="dialog"
         onClick={() => setOpen(true)}
@@ -120,7 +107,7 @@ function DatePickerPanel({
   }
 
   return (
-    <div className="anim-panel w-full max-w-sm rounded-xl border border-line bg-page p-5">
+    <div data-overlay-scroll className="anim-panel max-h-full overflow-y-auto w-full max-w-sm rounded-xl border border-line bg-page p-5">
       <h2 className="text-lg font-semibold">{t.pickers.dateTitle}</h2>
       <div className="mt-4 mb-2 flex items-center justify-between">
         <button
@@ -225,7 +212,7 @@ function TimePickerPanel({
   const now = toTimeInput(nowIso())
 
   return (
-    <div className="anim-panel w-full max-w-sm rounded-xl border border-line bg-page p-5">
+    <div data-overlay-scroll className="anim-panel max-h-full overflow-y-auto w-full max-w-sm rounded-xl border border-line bg-page p-5">
       <h2 className="text-lg font-semibold">{t.pickers.timeTitle}</h2>
       <div className="mt-4 flex items-center justify-center gap-14">
         <div className="relative">
@@ -291,39 +278,16 @@ function WheelColumn({
   ariaLabel: string
 }) {
   const scroller = useRef<HTMLDivElement>(null)
-  const fromScroll = useRef(false)
   const lastValue = useRef(value)
   const dragged = useRef(false)
 
-  function valueOf(scrollTop: number): number {
-    const index = Math.round(scrollTop / WHEEL_ITEM)
-    return wrap(index, length)
-  }
-
-  function scrollToValue(next: number, behavior: ScrollBehavior) {
-    const el = scroller.current
-    if (!el) return
-    const index = Math.round(el.scrollTop / WHEEL_ITEM)
-    const copy = Math.min(WHEEL_COPIES - 2, Math.max(1, Math.floor(index / length) || Math.floor(WHEEL_COPIES / 2)))
-    el.scrollTo({ top: (copy * length + wrap(next, length)) * WHEEL_ITEM, behavior })
-  }
-
   useLayoutEffect(() => {
     const el = scroller.current
-    if (!el) return
-    el.scrollTop = (Math.floor(WHEEL_COPIES / 2) * length + wrap(value, length)) * WHEEL_ITEM
+    if (!el || (el.scrollTop > 0 && lastValue.current === value)) return
+    const copy = Math.floor(WHEEL_COPIES / 2)
+    el.scrollTop = (copy * length + wrap(value, length)) * WHEEL_ITEM
     lastValue.current = value
-  }, [length])
-
-  useEffect(() => {
-    if (fromScroll.current) {
-      fromScroll.current = false
-      return
-    }
-    if (lastValue.current === value) return
-    lastValue.current = value
-    scrollToValue(value, 'smooth')
-  }, [value, length])
+  }, [length, value])
 
   useEffect(() => {
     const wheel = scroller.current
@@ -343,10 +307,9 @@ function WheelColumn({
     function onScroll() {
       const target = scroller.current
       if (!target) return
-      const next = valueOf(target.scrollTop)
+      const next = wrap(Math.round(target.scrollTop / WHEEL_ITEM), length)
       if (next !== lastValue.current) {
         lastValue.current = next
-        fromScroll.current = true
         onChange(next)
         tapHaptic()
       }
@@ -375,11 +338,6 @@ function WheelColumn({
       dragging = true
       dragged.current = false
       lastY = event.clientY
-      try {
-        target.setPointerCapture(event.pointerId)
-      } catch {
-        /* synthetic pointer or already released */
-      }
     }
 
     function onPointerMove(event: PointerEvent) {
@@ -388,6 +346,7 @@ function WheelColumn({
       const dy = event.clientY - lastY
       if (!dragged.current) {
         if (Math.abs(dy) < threshold) return
+        target.setPointerCapture(event.pointerId)
         dragged.current = true
         target.classList.add('is-dragging')
       }
@@ -429,12 +388,14 @@ function WheelColumn({
       className="relative w-14 overflow-hidden"
       style={{ height: WHEEL_ITEM * WHEEL_VISIBLE }}
     >
-      <div className="pointer-events-none absolute inset-x-0 top-1/2 z-10 h-10 -translate-y-1/2 rounded-lg bg-[rgb(55_53_47/8%)]" />
+      <div className="pointer-events-none absolute inset-x-0 top-1/2 z-10 h-10 -translate-y-1/2 rounded-lg bg-active" />
       <div
         ref={scroller}
         data-overlay-scroll
         tabIndex={0}
-        role="listbox"
+        role="spinbutton"
+        aria-valuemin={0}
+        aria-valuemax={length - 1}
         aria-label={ariaLabel}
         aria-valuenow={value}
         className="picker-wheel h-full overflow-y-auto overscroll-contain outline-none"
@@ -451,8 +412,7 @@ function WheelColumn({
         {items.map((item, index) => (
           <div
             key={index}
-            role="option"
-            aria-selected={item === value}
+            aria-hidden="true"
             className="picker-wheel-item flex w-full items-center justify-center text-xl font-medium tabular-nums text-ink"
             onClick={() => {
               if (dragged.current) return

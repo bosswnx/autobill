@@ -8,4 +8,5 @@ export {
   setLocale,
   subscribeLocale,
 } from './store'
-export { LocaleProvider, useI18n } from './LocaleProvider'
+export { useI18n } from './useI18n'
+export { LocaleProvider } from './LocaleProvider'

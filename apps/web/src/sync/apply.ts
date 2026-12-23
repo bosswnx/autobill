@@ -1,10 +1,10 @@
 import type {
   Account,
   Book,
-  Category,
   Change,
   EntityType,
-  Entry,
+  LegacyCategory,
+  LegacyEntry,
   Subscription,
   Tag,
 } from '@autobill/shared'
@@ -13,7 +13,7 @@ import { db } from '../db/database'
 import { deviceId, nid } from '../lib/id'
 import { nowIso } from '../lib/time'
 
-type Entity = Book | Account | Category | Tag | Entry | Subscription
+type Entity = Book | Account | LegacyCategory | Tag | LegacyEntry | Subscription
 
 function tableFor(entity: EntityType) {
   switch (entity) {
@@ -81,35 +81,36 @@ export async function rebindLocalToBook(canonicalBookId: string): Promise<void> 
     'rw',
     [db.books, db.categories, db.tags, db.entries, db.accounts, db.subscriptions, db.changes],
     async () => {
-    await rewriteCollection(db.categories as never, 'category', canonicalBookId, now)
-    await rewriteCollection(db.tags as never, 'tag', canonicalBookId, now)
-    await rewriteCollection(db.entries as never, 'entry', canonicalBookId, now)
-    await rewriteCollection(db.accounts as never, 'account', canonicalBookId, now)
-    await rewriteCollection(db.subscriptions as never, 'subscription', canonicalBookId, now)
+      await rewriteCollection(db.categories as never, 'category', canonicalBookId, now)
+      await rewriteCollection(db.tags as never, 'tag', canonicalBookId, now)
+      await rewriteCollection(db.entries as never, 'entry', canonicalBookId, now)
+      await rewriteCollection(db.accounts as never, 'account', canonicalBookId, now)
+      await rewriteCollection(db.subscriptions as never, 'subscription', canonicalBookId, now)
 
-    const books = await db.books.toArray()
-    for (const book of books) {
-      if (book.id === canonicalBookId || book.deletedAt) continue
-      const next: Book = {
-        ...book,
-        deletedAt: now,
-        rev: book.rev + 1,
-        updatedAt: now,
+      const books = await db.books.toArray()
+      for (const book of books) {
+        if (book.id === canonicalBookId || book.deletedAt) continue
+        const next: Book = {
+          ...book,
+          deletedAt: now,
+          rev: book.rev + 1,
+          updatedAt: now,
+        }
+        await db.books.put(next)
+        await db.changes.add({
+          id: nid(),
+          bookId: book.id,
+          entity: 'book',
+          entityId: book.id,
+          rev: next.rev,
+          payload: next,
+          deviceId: deviceId(),
+          createdAt: now,
+          seq: null,
+        })
       }
-      await db.books.put(next)
-      await db.changes.add({
-        id: nid(),
-        bookId: book.id,
-        entity: 'book',
-        entityId: book.id,
-        rev: next.rev,
-        payload: next,
-        deviceId: deviceId(),
-        createdAt: now,
-        seq: null,
-      })
-    }
-  })
+    },
+  )
 }
 
 async function rewriteCollection<T extends { id: string; bookId: string; rev: number; updatedAt: string }>(

@@ -3,12 +3,7 @@ import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { bodyLimit } from 'hono/body-limit'
 import type { Change, ConnectRequest, ConnectResponse, SyncRequest, SyncResponse } from '@autobill/shared'
-import {
-  isEntityType,
-  MAX_CHANGES_PER_SYNC,
-  MAX_TOKEN_LENGTH,
-  MIN_USER_TOKEN_LENGTH,
-} from '@autobill/shared'
+import { isEntityType, MAX_CHANGES_PER_SYNC, MAX_TOKEN_LENGTH, MIN_USER_TOKEN_LENGTH } from '@autobill/shared'
 import { loadConfig } from './config.ts'
 import { hashSecret, newDeviceToken, newId, safeEqual, spaceKey } from './crypto.ts'
 import {
@@ -29,6 +24,8 @@ import {
   withTxn,
 } from './db.ts'
 import { rateLimit } from './rateLimit.ts'
+import { mountApprovals } from './mcp/approvals.ts'
+import { issueAssistant, mountAssistants } from './mcp/devices.ts'
 import { mountMcp } from './mcp/http.ts'
 import { mountWeb } from './web.ts'
 
@@ -79,7 +76,10 @@ app.post('/v1/connect', async (c) => {
   const targetKey = String(body.targetKey ?? '').trim()
   const userToken = String(body.userToken ?? '').trim()
   const deviceId = String(body.deviceId ?? '').trim()
-  const deviceName = String(body.deviceName ?? '设备').trim().slice(0, 80) || '设备'
+  const deviceName =
+    String(body.deviceName ?? '设备')
+      .trim()
+      .slice(0, 80) || '设备'
 
   if (!safeEqual(targetKey, config.targetKey)) {
     return c.json({ error: 'invalid_target_key' }, 403)
@@ -87,7 +87,7 @@ app.post('/v1/connect', async (c) => {
   if (userToken.length < MIN_USER_TOKEN_LENGTH || userToken.length > MAX_TOKEN_LENGTH) {
     return c.json({ error: 'invalid_user_token' }, 400)
   }
-  if (!deviceId || deviceId.length > 80) {
+  if (!deviceId || deviceId.startsWith('mcp-') || deviceId.length > 80) {
     return c.json({ error: 'invalid_device' }, 400)
   }
 
@@ -108,6 +108,7 @@ app.post('/v1/connect', async (c) => {
       id: newId(),
       space_id: space.id,
       device_id: deviceId,
+      scope: 'web',
       name: deviceName,
       token_hash: tokenHash,
       created_at: now,
@@ -145,11 +146,9 @@ app.post('/v1/mcp/token', async (c) => {
   const targetKey = String(body.targetKey ?? '').trim()
   const userToken = String(body.userToken ?? '').trim()
   const deviceName = (String(body.deviceName ?? '').trim() || 'AI agent').slice(0, 80)
-  // One device row per named agent: the same name rotates its token, different
-  // names (Claude Code, Claude Desktop, ...) keep separate tokens alive.
-  const deviceId = (
-    String(body.deviceId ?? '').trim() || `mcp-${agentSlug(deviceName)}`
-  ).slice(0, 80)
+  const identity = String(body.deviceId ?? '').trim() || deviceName
+  // Preserve a named agent's retry keys across credential rotation.
+  const deviceId = 'mcp-' + hashSecret(identity).slice(0, 40)
 
   if (!safeEqual(targetKey, config.targetKey)) {
     return c.json({ error: 'invalid_target_key' }, 403)
@@ -160,7 +159,6 @@ app.post('/v1/mcp/token', async (c) => {
 
   const key = spaceKey(userToken, config.pepper)
   const now = new Date().toISOString()
-  const token = newDeviceToken()
 
   const result = withTxn(() => {
     let space = findSpaceByKey(key)
@@ -170,15 +168,7 @@ app.post('/v1/mcp/token', async (c) => {
       insertSpace(space)
       isNewSpace = true
     }
-    upsertDevice({
-      id: newId(),
-      space_id: space.id,
-      device_id: deviceId,
-      name: deviceName,
-      token_hash: hashSecret(token),
-      created_at: now,
-      last_seen: now,
-    })
+    const { token } = issueAssistant(space.id, deviceName, deviceId)
     return {
       token,
       spaceId: space.id,
@@ -191,6 +181,7 @@ app.post('/v1/mcp/token', async (c) => {
   })
 
   console.log('mcp token issued', `space=${result.spaceId.slice(0, 8)} device=${deviceId.slice(0, 24)}`)
+  c.header('Cache-Control', 'no-store')
   return c.json(result)
 })
 
@@ -256,6 +247,12 @@ app.post('/v1/sync', async (c) => {
   }
 })
 
+app.use('/v1/assistant/*', async (c, next) => {
+  c.header('Cache-Control', 'no-store')
+  await next()
+})
+mountAssistants(app, authDevice)
+mountApprovals(app, authDevice)
 mountMcp(app)
 
 if (config.webRoot) {
@@ -273,16 +270,8 @@ function authDevice(header: string | undefined) {
   if (!header?.startsWith('Bearer ')) return undefined
   const token = header.slice('Bearer '.length).trim()
   if (!token) return undefined
-  return findDeviceByTokenHash(hashSecret(token))
-}
-
-function agentSlug(name: string): string {
-  const slug = name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 40)
-  return slug || 'agent'
+  const device = findDeviceByTokenHash(hashSecret(token))
+  return device?.scope === 'web' ? device : undefined
 }
 
 function parseCursor(cursor: string | null | undefined): number | null {

@@ -1,37 +1,24 @@
-import type { Book, Category, Tag } from '@autobill/shared'
+import type { Book, Tag } from '@autobill/shared'
 import { useState } from 'react'
 import { useI18n } from '../i18n'
 import { useSubscriptions } from '../hooks/useLedger'
-import { CategoriesScreen } from './CategoriesScreen'
 import { SubscriptionsScreen } from './SubscriptionsScreen'
 import { TagsScreen } from './TagsScreen'
 
-type Tab = 'categories' | 'tags' | 'subscriptions'
+type Tab = 'tags' | 'subscriptions'
 
 type Props = {
   book: Book
   tags: Tag[]
-  categories: Category[]
   usage: Record<string, number>
-  categoryUsage: Record<string, number>
   onFilterTag: (id: string) => void
-  onFilterCategory: (id: string) => void
 }
 
-export function ManageScreen({
-  book,
-  tags,
-  categories,
-  usage,
-  categoryUsage,
-  onFilterTag,
-  onFilterCategory,
-}: Props) {
+export function ManageScreen({ book, tags, usage, onFilterTag }: Props) {
   const { t } = useI18n()
-  const [tab, setTab] = useState<Tab>('categories')
+  const [tab, setTab] = useState<Tab>('tags')
   const subscriptions = useSubscriptions(book.id)
   const tabs = [
-    { id: 'categories' as const, label: t.manage.categories },
     { id: 'tags' as const, label: t.manage.tags },
     { id: 'subscriptions' as const, label: t.manage.subscriptions },
   ]
@@ -47,15 +34,16 @@ export function ManageScreen({
           {t.manage.title}
         </h1>
         <div className="self-start overflow-hidden rounded-md bg-hover p-[3px]">
-          <div className="relative grid grid-cols-3">
+          <div className="relative grid grid-cols-2">
             <span
-              className="pointer-events-none absolute inset-y-0 w-1/3 rounded bg-page transition-transform duration-200 ease-out"
+              className="pointer-events-none absolute inset-y-0 w-1/2 rounded bg-page transition-transform duration-200 ease-out"
               style={{ transform: `translateX(${index * 100}%)` }}
             />
             {tabs.map((item) => (
               <button
                 key={item.id}
                 type="button"
+                aria-pressed={tab === item.id}
                 onClick={() => setTab(item.id)}
                 className={`relative z-10 whitespace-nowrap px-4 py-1.5 text-sm transition-colors duration-200 ${
                   tab === item.id ? 'text-ink' : 'text-muted hover:text-ink'
@@ -68,14 +56,7 @@ export function ManageScreen({
         </div>
       </header>
 
-      {tab === 'categories' ? (
-        <CategoriesScreen
-          bookId={book.id}
-          categories={categories}
-          usage={categoryUsage}
-          onFilterCategory={onFilterCategory}
-        />
-      ) : tab === 'tags' ? (
+      {tab === 'tags' ? (
         <TagsScreen bookId={book.id} tags={tags} usage={usage} onFilterTag={onFilterTag} />
       ) : (
         <SubscriptionsScreen book={book} tags={tags} usage={usage} subscriptions={subscriptions} />

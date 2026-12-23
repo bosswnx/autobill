@@ -1,5 +1,6 @@
+import { APPROVAL_SCHEMA } from './mcp/approval-schema.ts'
 import { createRequire } from 'node:module'
-import type { Account, Book, Category, Change, EntityType, Entry, Subscription, Tag } from '@autobill/shared'
+import type { Change, EntityType, Syncable } from '@autobill/shared'
 import { incomingWins } from '@autobill/shared'
 
 const require = createRequire(import.meta.url)
@@ -24,9 +25,19 @@ CREATE TABLE IF NOT EXISTS devices (
   device_id TEXT NOT NULL,
   name TEXT NOT NULL,
   token_hash TEXT NOT NULL UNIQUE,
+  scope TEXT NOT NULL DEFAULT 'legacy',
   created_at TEXT NOT NULL,
   last_seen TEXT NOT NULL,
   UNIQUE(space_id, device_id)
+);
+
+CREATE TABLE IF NOT EXISTS mcp_receipts (
+  space_id TEXT NOT NULL REFERENCES spaces(id),
+  device_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  entry_id TEXT NOT NULL,
+  PRIMARY KEY (space_id, device_id, request_id)
 );
 
 CREATE TABLE IF NOT EXISTS changes (
@@ -70,6 +81,7 @@ export type DeviceRow = {
   device_id: string
   name: string
   token_hash: string
+  scope: 'web' | 'assistant' | 'legacy'
   created_at: string
   last_seen: string
 }
@@ -92,6 +104,12 @@ let db: Sqlite
 export function openDb(path: string): Sqlite {
   db = new Database(path)
   db.exec(SCHEMA)
+  // Old tokens were interchangeable. Neither their name nor their device ID
+  // establishes whether a human or an assistant possesses them.
+  if (!db.prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name = 'scope'").get()) {
+    db.exec("ALTER TABLE devices ADD COLUMN scope TEXT NOT NULL DEFAULT 'legacy'")
+  }
+  db.exec(APPROVAL_SCHEMA)
   return db
 }
 
@@ -112,20 +130,28 @@ export function insertSpace(row: SpaceRow): void {
 }
 
 export function findDeviceByTokenHash(tokenHash: string): DeviceRow | undefined {
-  return db
-    .prepare('SELECT * FROM devices WHERE token_hash = ?')
-    .get(tokenHash) as DeviceRow | undefined
+  return db.prepare('SELECT * FROM devices WHERE token_hash = ?').get(tokenHash) as DeviceRow | undefined
 }
 
 export function upsertDevice(row: DeviceRow): void {
   db.prepare(
-    `INSERT INTO devices (id, space_id, device_id, name, token_hash, created_at, last_seen)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO devices (id, space_id, device_id, name, token_hash, created_at, last_seen, scope)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(space_id, device_id) DO UPDATE SET
        name = excluded.name,
+       scope = excluded.scope,
        token_hash = excluded.token_hash,
        last_seen = excluded.last_seen`,
-  ).run(row.id, row.space_id, row.device_id, row.name, row.token_hash, row.created_at, row.last_seen)
+  ).run(
+    row.id,
+    row.space_id,
+    row.device_id,
+    row.name,
+    row.token_hash,
+    row.created_at,
+    row.last_seen,
+    row.scope,
+  )
 }
 
 export function touchDevice(id: string, at: string): void {
@@ -170,6 +196,8 @@ export function hasCloudData(spaceId: string): boolean {
 }
 
 export function replaceSpace(spaceId: string): void {
+  db.prepare('DELETE FROM assistant_requests WHERE space_id = ?').run(spaceId)
+  db.prepare('DELETE FROM mcp_receipts WHERE space_id = ?').run(spaceId)
   db.prepare('DELETE FROM changes WHERE space_id = ?').run(spaceId)
   db.prepare('DELETE FROM entities WHERE space_id = ?').run(spaceId)
 }
@@ -241,10 +269,13 @@ export function maxSeq(spaceId: string): number {
 export function applyEntity(spaceId: string, change: Change): void {
   const payload = change.payload
   if (!payload || typeof payload !== 'object') return
-  const body = payload as Book | Category | Tag | Entry | Account | Subscription
+  const body = payload as Syncable
   const current = db
-    .prepare('SELECT updated_at AS updatedAt, rev FROM entities WHERE id = ?')
-    .get(body.id) as { updatedAt: string; rev: number } | undefined
+    .prepare('SELECT updated_at AS updatedAt, rev, space_id, entity FROM entities WHERE id = ?')
+    .get(body.id) as { updatedAt: string; rev: number; space_id: string; entity: string } | undefined
+  if (current && (current.space_id !== spaceId || current.entity !== change.entity)) {
+    throw new Error('invalid_change')
+  }
 
   if (!incomingWins(body, current)) return
 

@@ -10,12 +10,21 @@ export default defineConfig({
       '@autobill/shared': path.resolve(import.meta.dirname, '../../packages/shared/src/index.ts'),
     },
   },
+  build: {
+    rolldownOptions: {
+      output: {
+        // Keep the libraries that change infrequently cached across Web releases.
+        codeSplitting: {
+          groups: [
+            { name: 'react-runtime', test: /node_modules\/(react|react-dom|scheduler)\// },
+            { name: 'storage', test: /node_modules\/dexie\// },
+          ],
+        },
+      },
+    },
+  },
   server: {
     host: '127.0.0.1',
     port: 5173,
-    strictPort: Boolean(process.env.TAURI_ENV_PLATFORM),
-    watch: {
-      ignored: ['**/src-tauri/**'],
-    },
   },
 })

@@ -8,6 +8,7 @@ export function LanguageSwitch() {
       {LOCALES.map((item) => (
         <button
           key={item.id}
+          aria-pressed={locale === item.id}
           type="button"
           onClick={() => setLocale(item.id)}
           className={`min-w-[4.5rem] rounded px-3 py-1.5 text-sm transition-colors duration-150 ${

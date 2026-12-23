@@ -1,11 +1,12 @@
 import type { Book, Subscription, SubscriptionCadence, Tag } from '@autobill/shared'
 import { Plus } from 'lucide-react'
-import { useMemo, useRef, useState, type ReactNode } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { AmountKeypad } from '../components/AmountKeypad'
-import { calendarGridStyle, CompactPicker } from '../components/DateTimePickers'
+import { CompactPicker } from '../components/DateTimePickers'
 import { Overlay } from '../components/Overlay'
-import { TagChip } from '../components/TagChip'
-import { createSubscription, createTag, deleteSubscription, updateSubscription } from '../db/mutations'
+import { EntryTags } from '../components/EntryTags'
+import { EditorActions } from '../components/EditorActions'
+import { createSubscription, deleteSubscription, updateSubscription } from '../db/mutations'
 import { useI18n } from '../i18n'
 import { amountFromYuan, amountYuan, EMPTY_AMOUNT, type AmountExpr } from '../lib/amountKeypad'
 import { entryTitle } from '../lib/entryTitle'
@@ -13,8 +14,8 @@ import { nid } from '../lib/id'
 import { centsToYuanInput, yuanToCents } from '../lib/money'
 import { timesOf, type TimeSlot } from '../lib/subscriptionSchedule'
 import { useSwipeToClose } from '../lib/swipeToClose'
-import { firstSortedTagName, sortByUsage, tagsOfKind } from '../lib/tags'
-import { daysInMonth, formatMonthShort, formatMonthYear } from '../lib/time'
+import { firstSortedTagName } from '../lib/tags'
+import { calendarGridStyle, daysInMonth, formatMonthShort, formatMonthYear } from '../lib/time'
 
 type Props = {
   book: Book
@@ -57,7 +58,12 @@ function defaultSlot(cadence: SubscriptionCadence, now: Date): TimeSlot {
   }
 }
 
-function adaptSlot(next: SubscriptionCadence, prev: SubscriptionCadence, slot: TimeSlot, now: Date): TimeSlot {
+function adaptSlot(
+  next: SubscriptionCadence,
+  prev: SubscriptionCadence,
+  slot: TimeSlot,
+  now: Date,
+): TimeSlot {
   if (next === 'weekly') {
     return {
       ...slot,
@@ -83,7 +89,8 @@ function timeSlotLabel(slot: TimeSlot, t: ReturnType<typeof useI18n>['t']): stri
   const time = hhmm(slot.hour, slot.minute)
   const prefix = cadenceLabel(slot.cadence, t)
   if (slot.cadence === 'weekly') return `${prefix} ${t.sub.weekdayName(slot.day)} ${time}`
-  if (slot.cadence === 'yearly') return `${prefix} ${t.sub.monthDayLabel(formatMonthShort(slot.month), slot.day)} ${time}`
+  if (slot.cadence === 'yearly')
+    return `${prefix} ${t.sub.monthDayLabel(formatMonthShort(slot.month), slot.day)} ${time}`
   if (slot.fromEnd) return `${prefix} ${t.sub.lastNthDay(slot.day)} ${time}`
   return `${prefix} ${t.sub.nthDay(slot.day)} ${time}`
 }
@@ -102,44 +109,28 @@ function sameClock(a: TimeSlot, b: TimeSlot): boolean {
 export function SubscriptionSheet({ book, tags, usage, subscription, onClose, onSaved }: Props) {
   const { t } = useI18n()
   const now = new Date()
-  const [type, setType] = useState<'expense' | 'income'>(subscription?.type === 'income' ? 'income' : 'expense')
+  const [type, setType] = useState<'expense' | 'income'>(
+    subscription?.type === 'income' ? 'income' : 'expense',
+  )
   const [amount, setAmount] = useState<AmountExpr>(
     subscription ? amountFromYuan(centsToYuanInput(subscription.amountCents)) : EMPTY_AMOUNT,
   )
-  const [tagIds, setTagIds] = useState<string[]>(() => {
-    const ids = subscription?.tagIds ?? []
-    const allowed = new Set(
-      tags.filter((tag) => tag.kind === (subscription?.type === 'income' ? 'income' : 'expense')).map((tag) => tag.id),
-    )
-    return ids.filter((id) => allowed.has(id))
-  })
+  const [currency, setCurrency] = useState(subscription?.currency || book.currency)
+  const [tagIds, setTagIds] = useState<string[]>(subscription?.tagIds ?? [])
   const [note, setNote] = useState(subscription?.note ?? '')
   const [times, setTimes] = useState<TimeSlot[]>(() =>
     subscription ? timesOf(subscription) : [defaultSlot('monthly', now)],
   )
   const [enabled, setEnabled] = useState(subscription?.enabled ?? true)
   const [editingTime, setEditingTime] = useState<TimeSlot | 'new' | null>(null)
-  const [tagQuery, setTagQuery] = useState('')
-  const [tagSearchOpen, setTagSearchOpen] = useState(false)
   const [error, setError] = useState('')
-  const [saving, setSaving] = useState(false)
+  const [tagBusy, setTagBusy] = useState(false)
   const closeRef = useRef<() => void>(() => {})
   const swipe = useSwipeToClose(() => closeRef.current())
 
-  const kindTags = useMemo(
-    () => sortByUsage(tagsOfKind(tags, type === 'income' ? 'income' : 'expense'), usage),
-    [tags, usage, type],
-  )
-  const visibleTags = useMemo(() => {
-    const needle = tagQuery.trim().toLowerCase()
-    if (!needle) return kindTags
-    return kindTags.filter((tag) => tag.name.toLowerCase().includes(needle))
-  }, [kindTags, tagQuery])
-
-  const exactMatch = kindTags.some((tag) => tag.name === tagQuery.trim())
-  const detailPlaceholder = entryTitle('', type, firstSortedTagName(tagIds, kindTags, usage))
+  const detailPlaceholder = entryTitle('', type, firstSortedTagName(tagIds, tags, usage))
   const yuan = amountYuan(amount)
-  const amountCents = yuan === null ? (amount.op ? null : yuanToCents('0')) : yuanToCents(yuan)
+  const amountCents = yuan === null ? null : yuanToCents(yuan)
   const amountNegative = amountCents !== null && amountCents < 0
 
   function upsertTime(slot: TimeSlot) {
@@ -160,11 +151,7 @@ export function SubscriptionSheet({ book, tags, usage, subscription, onClose, on
       setError(t.entry.amountNegative)
       return
     }
-    if (yuan === null && amount.op) {
-      setError(t.entry.amountRequired)
-      return
-    }
-    if (amountCents === null) {
+    if (amountCents === null || !Number.isSafeInteger(amountCents)) {
       setError(t.entry.amountRequired)
       return
     }
@@ -173,254 +160,154 @@ export function SubscriptionSheet({ book, tags, usage, subscription, onClose, on
       return
     }
 
-    setSaving(true)
     setError('')
     const draft = {
       type,
       amountCents,
-      currency: book.currency,
-      tagIds: tagIds.filter((id) => kindTags.some((tag) => tag.id === id)),
+      currency,
+      tagIds,
       note: note.trim(),
       times,
       enabled,
     }
-    try {
-      if (subscription) await updateSubscription(subscription.id, draft)
-      else await createSubscription({ bookId: book.id, ...draft })
-      onSaved()
-      return true
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  async function addTagFromQuery() {
-    const name = tagQuery.trim()
-    if (!name) return
-    const tag = await createTag(book.id, name, undefined, null, type === 'income' ? 'income' : 'expense')
-    setTagIds((current) => (current.includes(tag.id) ? current : [...current, tag.id]))
-    setTagQuery('')
+    if (subscription) await updateSubscription(subscription.id, draft)
+    else await createSubscription({ bookId: book.id, ...draft })
+    onSaved()
+    return true
   }
 
   return (
     <>
-    <Overlay onClose={onClose} exitMs={320} className="items-end sm:items-center sm:overlay-pad">
-      {(close) => {
-        closeRef.current = close
-        return (
-          <div
-            ref={swipe.sheetRef}
-            {...swipe.pointerProps}
-            className="anim-sheet flex max-h-[92%] w-full max-w-lg touch-pan-y flex-col overflow-hidden rounded-t-[20px] bg-page sm:max-h-full sm:rounded-xl sm:border sm:border-line"
-          >
-            <div className="flex justify-center pt-2 pb-1 sm:hidden" aria-hidden>
-              <span className="h-1 w-9 rounded-full bg-handle" />
-            </div>
-            <div className="flex items-center justify-between gap-3 px-5 pt-2 sm:pt-4">
-              <h2 className="shrink-0 text-lg font-semibold">{subscription ? t.sub.edit : t.sub.add}</h2>
-              <div className="flex items-center gap-2">
-                <span className="text-sm text-muted">{enabled ? t.sub.enabled : t.sub.disabled}</span>
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={enabled}
-                  aria-label={enabled ? t.sub.enabled : t.sub.disabled}
-                  onClick={() => setEnabled((value) => !value)}
-                  className={`relative h-6 w-10 shrink-0 appearance-none rounded-full border-0 p-0 transition-colors duration-150 ${
-                    enabled ? 'bg-accent' : 'bg-switch-off'
-                  }`}
-                >
-                  <span
-                    className={`absolute top-0.5 size-5 rounded-full bg-knob shadow-sm ${
-                      enabled ? 'right-0.5 left-auto' : 'left-0.5'
-                    }`}
-                  />
-                </button>
+      <Overlay onClose={onClose} exitMs={320} className="items-end sm:items-center sm:overlay-pad">
+        {(close) => {
+          closeRef.current = close
+          return (
+            <div
+              ref={swipe.sheetRef}
+              {...swipe.pointerProps}
+              className="anim-sheet flex max-h-[97%] w-full max-w-lg touch-pan-y flex-col overflow-hidden rounded-t-[20px] bg-page sm:max-h-full sm:rounded-xl sm:border sm:border-line"
+            >
+              <div className="flex justify-center pt-2 pb-1 sm:hidden" aria-hidden>
+                <span className="h-1 w-9 rounded-full bg-handle" />
               </div>
-            </div>
-
-            <div className="flex items-stretch justify-start px-5 pt-3">
-              <div className="shrink-0 overflow-hidden rounded-md bg-hover p-[3px]">
-                <div className="relative grid grid-cols-2">
-                  <span
-                    className="pointer-events-none absolute inset-y-0 w-1/2 rounded bg-page transition-transform duration-200 ease-out"
-                    style={{ transform: type === 'income' ? 'translateX(100%)' : 'translateX(0)' }}
-                  />
-                  {(['expense', 'income'] as const).map((item) => (
-                    <button
-                      key={item}
-                      type="button"
-                      onClick={() => {
-                        setType(item)
-                        const allowed = new Set(tagsOfKind(tags, item).map((tag) => tag.id))
-                        setTagIds((current) => current.filter((id) => allowed.has(id)))
-                        setTagQuery('')
-                      }}
-                      className={`relative z-10 whitespace-nowrap px-3 py-1.5 text-sm transition-colors duration-200 ${
-                        type === item ? 'text-ink' : 'text-muted hover:text-ink'
+              <div className="flex items-center justify-between gap-3 px-5 pt-2 sm:pt-4">
+                <h2 className="shrink-0 text-lg font-semibold">{subscription ? t.sub.edit : t.sub.add}</h2>
+                <div className="flex items-center gap-2">
+                  <span className="text-sm text-muted">{enabled ? t.sub.enabled : t.sub.disabled}</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={enabled}
+                    aria-label={enabled ? t.sub.enabled : t.sub.disabled}
+                    onClick={() => setEnabled((value) => !value)}
+                    className={`relative h-6 w-10 shrink-0 appearance-none rounded-full border-0 p-0 transition-colors duration-150 ${
+                      enabled ? 'bg-accent' : 'bg-switch-off'
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 size-5 rounded-full bg-knob shadow-sm ${
+                        enabled ? 'right-0.5 left-auto' : 'left-0.5'
                       }`}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-stretch justify-start px-5 pt-3">
+                <div className="shrink-0 overflow-hidden rounded-md bg-hover p-[3px]">
+                  <div className="relative grid grid-cols-2">
+                    <span
+                      className="pointer-events-none absolute inset-y-0 w-1/2 rounded bg-page transition-transform duration-200 ease-out"
+                      style={{ transform: type === 'income' ? 'translateX(100%)' : 'translateX(0)' }}
+                    />
+                    {(['expense', 'income'] as const).map((item) => (
+                      <button
+                        key={item}
+                        type="button"
+                        aria-pressed={type === item}
+                        onClick={() => setType(item)}
+                        className={`relative z-10 whitespace-nowrap px-3 py-1.5 text-sm transition-colors duration-200 ${
+                          type === item ? 'text-ink' : 'text-muted hover:text-ink'
+                        }`}
+                      >
+                        {t.entryType[item]}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div data-overlay-scroll className="flex-1 overflow-y-auto px-5 py-3">
+                <div className="text-xs text-faint">{t.sub.times}</div>
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {times.map((slot) => (
+                    <button
+                      key={slot.id}
+                      type="button"
+                      onClick={() => setEditingTime(slot)}
+                      className="flex h-[38px] min-w-0 flex-1 basis-44 items-center justify-between rounded-md bg-field px-3 text-left text-sm text-muted transition-colors duration-150 hover:bg-field-hover hover:text-ink"
                     >
-                      {t.entryType[item]}
+                      <span className="truncate tabular-nums">{timeSlotLabel(slot, t)}</span>
                     </button>
                   ))}
-                </div>
-              </div>
-            </div>
-
-            <div data-overlay-scroll className="flex-1 overflow-y-auto px-5 py-3">
-              <div className="text-xs text-faint">{t.sub.times}</div>
-              <div className="mt-2 flex flex-col gap-1.5">
-                {times.map((slot) => (
                   <button
-                    key={slot.id}
                     type="button"
-                    onClick={() => setEditingTime(slot)}
-                    className="flex h-[38px] items-center justify-between rounded-md bg-field px-3 text-left text-sm text-muted transition-colors duration-150 hover:bg-field-hover hover:text-ink"
+                    onClick={() => setEditingTime('new')}
+                    className="flex h-[38px] items-center justify-center gap-1.5 rounded-md bg-field px-3 text-sm text-muted transition-colors duration-150 hover:bg-field-hover hover:text-ink"
                   >
-                    <span className="truncate tabular-nums">{timeSlotLabel(slot, t)}</span>
+                    <Plus size={14} strokeWidth={1.5} />
+                    {t.sub.addTime}
                   </button>
-                ))}
-                <button
-                  type="button"
-                  onClick={() => setEditingTime('new')}
-                  className="flex h-[38px] items-center justify-center gap-1.5 rounded-md bg-field px-3 text-sm text-muted transition-colors duration-150 hover:bg-field-hover hover:text-ink"
-                >
-                  <Plus size={14} strokeWidth={1.5} />
-                  {t.sub.addTime}
-                </button>
-              </div>
+                </div>
 
-              <div className="mt-4 text-xs text-faint">{t.entry.tags}</div>
-              {tagSearchOpen && (
-                <div className="anim-page mt-2">
+                <Field label={t.entry.note} className="mt-3">
                   <input
-                    autoFocus
-                    value={tagQuery}
-                    onChange={(event) => setTagQuery(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') {
-                        event.preventDefault()
-                        void addTagFromQuery()
-                      }
-                      if (event.key === 'Escape') {
-                        setTagSearchOpen(false)
-                        setTagQuery('')
-                      }
-                    }}
-                    placeholder={t.entry.tagSearchPlaceholder}
+                    value={note}
+                    onChange={(event) => setNote(event.target.value)}
+                    placeholder={detailPlaceholder}
                     className={fieldClass}
                   />
-                  {tagQuery.trim() && !exactMatch && (
-                    <button
-                      type="button"
-                      onClick={() => void addTagFromQuery()}
-                      className="mt-2 inline-flex h-[22px] items-center rounded bg-field px-1.5 text-sm text-muted transition-colors duration-150 hover:bg-field-hover hover:text-ink"
-                    >
-                      {t.entry.createNamed(tagQuery.trim())}
-                    </button>
-                  )}
-                </div>
-              )}
-              <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  aria-label={t.entry.tagSearchAria}
-                  aria-expanded={tagSearchOpen}
-                  onClick={() => {
-                    if (tagSearchOpen) setTagQuery('')
-                    setTagSearchOpen((open) => !open)
-                  }}
-                  className={`flex size-[22px] items-center justify-center rounded transition-colors duration-150 ${
-                    tagSearchOpen
-                      ? 'bg-field-hover text-ink'
-                      : 'bg-field text-muted hover:bg-field-hover hover:text-ink'
-                  }`}
-                >
-                  <SearchIcon />
-                </button>
-                {visibleTags.map((tag) => (
-                  <TagChip
-                    key={tag.id}
-                    tag={tag}
-                    active={tagIds.includes(tag.id)}
-                    onClick={() =>
-                      setTagIds((current) =>
-                        current.includes(tag.id)
-                          ? current.filter((id) => id !== tag.id)
-                          : [...current, tag.id],
-                      )
-                    }
-                  />
-                ))}
-              </div>
-
-              <Field label={t.entry.note} className="mt-4">
-                <input
-                  value={note}
-                  onChange={(event) => setNote(event.target.value)}
-                  placeholder={detailPlaceholder}
-                  className={fieldClass}
+                </Field>
+                <EntryTags
+                  bookId={book.id}
+                  tags={tags}
+                  usage={usage}
+                  note={note}
+                  value={tagIds}
+                  onChange={setTagIds}
+                  onBusy={setTagBusy}
                 />
-              </Field>
 
-              <div className="mt-4">
-                <div className="text-xs text-faint">{t.entry.amount}</div>
-                <div className="mt-1">
-                  <AmountKeypad expr={amount} onChange={setAmount} />
+                <div className="mt-4">
+                  <div className="text-xs text-faint">{t.entry.amount}</div>
+                  <div className="mt-1">
+                    <AmountKeypad
+                      expr={amount}
+                      currency={currency}
+                      originalCurrency={subscription?.currency}
+                      bookCurrency={book.currency}
+                      onCurrencyChange={setCurrency}
+                      onChange={(next) => {
+                        setAmount(next)
+                        setError('')
+                      }}
+                    />
+                  </div>
                 </div>
               </div>
-
-              {error && !amountNegative ? (
-                <p className="mt-4 text-sm text-expense">{error}</p>
-              ) : null}
+              <EditorActions
+                busy={tagBusy}
+                error={amountNegative ? t.entry.amountNegative : error}
+                onSave={save}
+                onClose={close}
+                onDelete={subscription ? () => deleteSubscription(subscription.id) : undefined}
+                deleteTitle={t.sub.deleteTitle}
+                deleteHint={t.sub.deleteHint}
+              />
             </div>
-
-            <div className="flex items-center justify-between gap-3 border-t border-line px-5 py-3 pb-[max(0.75rem,var(--sab))]">
-              {subscription ? (
-                <button
-                  type="button"
-                  className="rounded-md border border-expense px-3 py-1.5 text-sm text-expense hover:bg-hover"
-                  onClick={async () => {
-                    await deleteSubscription(subscription.id)
-                    close()
-                  }}
-                >
-                  {t.common.delete}
-                </button>
-              ) : (
-                <span />
-              )}
-              <div className="relative flex gap-1">
-                {amountNegative ? (
-                  <p className="pointer-events-none absolute right-full top-1/2 mr-2 -translate-y-1/2 whitespace-nowrap text-sm text-expense">
-                    {t.entry.amountNegative}
-                  </p>
-                ) : null}
-                <button
-                  type="button"
-                  className="rounded-md bg-field px-4 py-1.5 text-sm text-muted transition-colors duration-150 hover:bg-field-hover hover:text-ink"
-                  onClick={close}
-                >
-                  {t.common.cancel}
-                </button>
-                <button
-                  type="button"
-                  disabled={saving || amountNegative}
-                  onClick={() =>
-                    void save().then((ok) => {
-                      if (ok) close()
-                    })
-                  }
-                  className="rounded-md bg-accent px-4 py-1.5 text-sm text-accent-ink hover:brightness-95 disabled:opacity-40"
-                >
-                  {saving ? t.common.saving : t.common.save}
-                </button>
-              </div>
-            </div>
-          </div>
-        )
-      }}
-    </Overlay>
+          )
+        }}
+      </Overlay>
       {editingTime && (
         <TimeEditorOverlay
           initial={editingTime === 'new' ? defaultSlot('monthly', now) : editingTime}
@@ -471,13 +358,18 @@ function TimeEditorOverlay({
   function changeCadence(next: SubscriptionCadence) {
     if (next === cadence) return
     setPicking(null)
-    const adapted = adaptSlot(next, cadence, {
-      ...initial,
+    const adapted = adaptSlot(
+      next,
       cadence,
-      month,
-      day,
-      fromEnd,
-    }, now)
+      {
+        ...initial,
+        cadence,
+        month,
+        day,
+        fromEnd,
+      },
+      now,
+    )
     setCadence(next)
     setDay(adapted.day)
     setFromEnd(adapted.fromEnd)
@@ -500,7 +392,10 @@ function TimeEditorOverlay({
     <>
       <Overlay onClose={onClose} className="overlay-pad z-[60] items-center">
         {(close) => (
-          <div className="anim-panel w-full max-w-sm rounded-xl border border-line bg-page p-5">
+          <div
+            data-overlay-scroll
+            className="anim-panel max-h-full overflow-y-auto w-full max-w-sm rounded-xl border border-line bg-page p-5"
+          >
             <h2 className="text-lg font-semibold">{isNew ? t.sub.addTime : t.sub.editTime}</h2>
             <div className="mt-4">
               <Segmented
@@ -531,7 +426,7 @@ function TimeEditorOverlay({
                   ) : null}
                   <button
                     type="button"
-                    aria-label={t.sub.pickDay}
+                    aria-label={t.sub.pickDay + ' ' + day}
                     onClick={() => setPicking('day')}
                     className={pickerBtnClass}
                   >
@@ -544,7 +439,9 @@ function TimeEditorOverlay({
               ) : (
                 <button
                   type="button"
-                  aria-label={cadence === 'weekly' ? t.sub.pickWeekday : t.sub.pickDay}
+                  aria-label={
+                    (cadence === 'weekly' ? t.sub.pickWeekday : t.sub.pickDay) + ' ' + dayButtonLabel
+                  }
                   onClick={() => setPicking(cadence === 'weekly' ? 'weekday' : 'monthDay')}
                   className={pickerBtnClass}
                 >
@@ -561,7 +458,9 @@ function TimeEditorOverlay({
                 overlayClassName="overlay-pad z-[70] items-center"
               />
             </div>
-            <div className={`mt-6 flex items-center ${onDelete ? 'justify-between' : 'justify-end'}`}>
+            <div
+              className={`mt-6 flex flex-wrap items-center gap-1 ${onDelete ? 'justify-between' : 'justify-end'}`}
+            >
               {onDelete ? (
                 <button
                   type="button"
@@ -654,7 +553,10 @@ function DayPickerOverlay({
   return (
     <Overlay onClose={onClose} className={overlayClassName}>
       {(close) => (
-        <div className="anim-panel w-full max-w-sm rounded-xl border border-line bg-page p-5">
+        <div
+          data-overlay-scroll
+          className="anim-panel max-h-full overflow-y-auto w-full max-w-sm rounded-xl border border-line bg-page p-5"
+        >
           <h2 className="text-lg font-semibold">{title}</h2>
           <div className="mt-4 grid grid-cols-7 gap-1 text-center">
             {Array.from({ length: 31 }, (_, index) => {
@@ -663,6 +565,7 @@ function DayPickerOverlay({
                 <button
                   key={day}
                   type="button"
+                  aria-pressed={day === picked}
                   onClick={() => setPicked(day)}
                   className={`rounded py-1.5 text-sm tabular-nums transition-colors duration-150 ${
                     day === picked ? 'bg-accent text-accent-ink' : 'text-ink hover:bg-hover'
@@ -729,7 +632,10 @@ function MonthDayPickerOverlay({
   return (
     <Overlay onClose={onClose} className={overlayClassName}>
       {(close) => (
-        <div className="anim-panel w-full max-w-sm rounded-xl border border-line bg-page p-5">
+        <div
+          data-overlay-scroll
+          className="anim-panel max-h-full overflow-y-auto w-full max-w-sm rounded-xl border border-line bg-page p-5"
+        >
           <h2 className="text-lg font-semibold">{t.sub.pickMonthDay}</h2>
           <div className="mt-4 mb-2 flex items-center justify-between">
             <button
@@ -822,13 +728,17 @@ function WeekdayPickerOverlay({
   return (
     <Overlay onClose={onClose} className={overlayClassName}>
       {(close) => (
-        <div className="anim-panel w-full max-w-sm rounded-xl border border-line bg-page p-5">
+        <div
+          data-overlay-scroll
+          className="anim-panel max-h-full overflow-y-auto w-full max-w-sm rounded-xl border border-line bg-page p-5"
+        >
           <h2 className="text-lg font-semibold">{t.sub.pickWeekday}</h2>
           <div className="mt-4 grid grid-cols-7 gap-1 text-center">
             {Array.from({ length: 7 }, (_, index) => (
               <button
                 key={index}
                 type="button"
+                aria-pressed={index === picked}
                 onClick={() => setPicked(index)}
                 className={`rounded py-2 text-sm transition-colors duration-150 ${
                   index === picked ? 'bg-accent text-accent-ink' : 'text-ink hover:bg-hover'
@@ -893,6 +803,7 @@ function Segmented<T extends string>({
           <button
             key={option.id}
             type="button"
+            aria-pressed={value === option.id}
             onClick={() => onChange(option.id)}
             className={`relative z-10 whitespace-nowrap px-2.5 py-1.5 text-sm transition-colors duration-200 ${
               value === option.id ? 'text-ink' : 'text-muted hover:text-ink'
@@ -906,24 +817,7 @@ function Segmented<T extends string>({
   )
 }
 
-function SearchIcon() {
-  return (
-    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden>
-      <circle cx="7" cy="7" r="4.2" stroke="currentColor" strokeWidth="1.4" />
-      <path d="M10.2 10.2 13 13" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-    </svg>
-  )
-}
-
-function Field({
-  label,
-  className,
-  children,
-}: {
-  label: string
-  className?: string
-  children: ReactNode
-}) {
+function Field({ label, className, children }: { label: string; className?: string; children: ReactNode }) {
   return (
     <label className={`block min-w-0 ${className ?? ''}`}>
       <span className="block text-xs text-faint">{label}</span>

@@ -1,49 +1,49 @@
 type Closer = () => void
-
 const stack: Closer[] = []
-let listening = false
-let ignoreNextPop = 0
+let popping = false
+let scheduled = false
 
-function isOverlayState(state: unknown): boolean {
-  return !!state && typeof state === 'object' && 'overlay' in state
+function depth() {
+  const value = history.state?.autobillOverlay
+  return typeof value === 'number' ? value : 0
 }
 
-function onPopState() {
-  if (ignoreNextPop > 0) {
-    ignoreNextPop -= 1
-    return
+// Batch nested dialogs that unmount together, including React StrictMode's
+// setup/cleanup cycle. Wait for history.go to finish before pushing again.
+function reconcile() {
+  if (scheduled || popping) return
+  scheduled = true
+  queueMicrotask(() => {
+    scheduled = false
+    if (popping) return
+    if (depth() > stack.length) {
+      popping = true
+      history.go(stack.length - depth())
+      return
+    }
+    for (let i = depth(); i < stack.length; i++) history.pushState({ autobillOverlay: i + 1 }, '')
+    if (!stack.length) window.removeEventListener('popstate', onPop)
+  })
+}
+
+function onPop() {
+  if (!popping) {
+    const target = depth()
+    while (stack.length > target) stack.pop()?.()
   }
-  const closer = stack.pop()
-  closer?.()
-  if (stack.length === 0) stop()
+  popping = false
+  reconcile()
 }
 
-function start() {
-  if (listening) return
-  listening = true
-  window.addEventListener('popstate', onPopState)
-}
-
-function stop() {
-  if (!listening) return
-  listening = false
-  window.removeEventListener('popstate', onPopState)
-}
-
-/** Overlay 打开时压一条历史。系统返回 / 侧滑会关掉最上层。点关闭时自己 pop，避免误关下一层。 */
 export function registerOverlayBack(close: Closer): () => void {
+  if (!stack.length && !popping && depth()) history.replaceState(null, '')
   stack.push(close)
-  history.pushState({ overlay: stack.length }, '')
-  start()
-
+  window.addEventListener('popstate', onPop)
+  reconcile()
   return () => {
     const index = stack.lastIndexOf(close)
     if (index === -1) return
     stack.splice(index, 1)
-    if (isOverlayState(history.state)) {
-      ignoreNextPop += 1
-      history.back()
-    }
-    if (stack.length === 0) stop()
+    reconcile()
   }
 }

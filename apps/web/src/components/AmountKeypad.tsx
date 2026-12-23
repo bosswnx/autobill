@@ -1,6 +1,6 @@
 import { Delete as BackspaceIcon } from 'lucide-react'
-import { useEffect, useRef, type ReactNode } from 'react'
-import { catalogs, useI18n } from '../i18n'
+import { useEffect, useEffectEvent, useRef, type ReactNode } from 'react'
+import { useI18n } from '../i18n'
 import type { AmountExpr } from '../lib/amountKeypad'
 import {
   applyAmountKey,
@@ -13,45 +13,79 @@ import {
   pressToggleOp,
 } from '../lib/amountKeypad'
 import { tapHaptic } from '../lib/haptic'
+import { currencyLabel, sameCurrency } from '../lib/money'
 
 type Props = {
   expr: AmountExpr
   onChange: (next: AmountExpr) => void
+  currency: string
+  originalCurrency?: string
+  bookCurrency: string
+  onCurrencyChange: (currency: string) => void
 }
 
 const KEY =
-  'amount-key flex h-14 items-center justify-center rounded-md text-[22px] font-medium leading-none transition-colors duration-150'
+  'amount-key flex h-[clamp(2.75rem,6.4dvh,3.5rem)] items-center justify-center rounded-md text-[22px] font-medium leading-none transition-colors duration-150'
 const NUM = `${KEY} bg-field text-ink hover:bg-field-hover`
 const OP = `${KEY} amount-key-op bg-key-op text-muted hover:bg-key-op-hover hover:text-ink`
 
 const LONG_PRESS_MS = 450
 
-export function AmountKeypad({ expr, onChange }: Props) {
+export function AmountKeypad({
+  expr,
+  onChange,
+  currency,
+  originalCurrency,
+  bookCurrency,
+  onCurrencyChange,
+}: Props) {
   const { t } = useI18n()
+  const pad = useRef<HTMLDivElement>(null)
   const shown = displayAmount(expr)
-  const exprRef = useRef(expr)
-  const onChangeRef = useRef(onChange)
-  exprRef.current = expr
-  onChangeRef.current = onChange
+  const handleKey = useEffectEvent((event: KeyboardEvent) => {
+    if (event.defaultPrevented || event.isComposing || event.ctrlKey || event.altKey || event.metaKey) return
+    if (isEditingField(event.target) || pad.current?.closest('[inert]')) return
+    if (event.key === 'Escape') return
+    if (event.key === 'Enter' && event.target instanceof Element && event.target.closest('button,summary'))
+      return
+    const next = applyAmountKey(expr, event.key)
+    if (!next) return
+    event.preventDefault()
+    onChange(next)
+  })
 
   useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if (isEditingField(event.target)) return
-      if (event.key === 'Enter' && isActionButton(event.target)) return
-      const next = applyAmountKey(exprRef.current, event.key)
-      if (!next) return
-      event.preventDefault()
-      onChangeRef.current(next)
-    }
+    const onKeyDown = (event: KeyboardEvent) => handleKey(event)
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
   return (
-    <div>
+    <div ref={pad}>
+      {originalCurrency && !sameCurrency(originalCurrency, bookCurrency) && (
+        <label className="mb-3 flex cursor-pointer items-start gap-2.5 rounded-md bg-field px-3 py-2">
+          <input
+            type="checkbox"
+            checked={sameCurrency(currency, bookCurrency)}
+            onChange={(event) => onCurrencyChange(event.target.checked ? bookCurrency : originalCurrency)}
+            className="mt-0.5 size-4 shrink-0 cursor-pointer accent-accent"
+            aria-label={t.entry.correctCurrency(bookCurrency)}
+            aria-describedby="currency-hint"
+          />
+          <span className="flex min-w-0 flex-col gap-0.5 [overflow-wrap:anywhere]">
+            <span className="text-sm font-medium">{t.entry.correctCurrency(bookCurrency)}</span>
+            <span id="currency-hint" className="text-xs text-muted">
+              {t.entry.currencyHint(originalCurrency)}
+            </span>
+          </span>
+        </label>
+      )}
       <div className="flex items-baseline gap-1 border-b border-line pb-2">
-        <span className="text-2xl text-faint">¥</span>
-        <div className={`w-full text-4xl font-semibold tracking-tight ${shown ? 'text-ink' : 'text-faint'}`}>
+        <span className="max-w-1/3 text-2xl text-faint [overflow-wrap:anywhere]">{currencyLabel(currency)}</span>
+        <div
+          aria-live="polite"
+          className={`min-w-0 [overflow-wrap:anywhere] ${shown.length > 12 ? 'text-2xl' : 'text-4xl'} font-semibold tracking-tight ${shown ? 'text-ink' : 'text-faint'}`}
+        >
           {shown || '0'}
         </div>
       </div>
@@ -210,21 +244,8 @@ function Key({
 
 function isEditingField(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false
+  if (target instanceof HTMLInputElement && target.type === 'checkbox') return false
   const tag = target.tagName
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
   return target.isContentEditable
-}
-
-function isActionButton(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false
-  const button = target.closest('button')
-  if (!button) return false
-  const label = button.textContent?.trim()
-  if (!label) return false
-  return Object.values(catalogs).some(
-    (messages) =>
-      label === messages.common.save ||
-      label === messages.common.delete ||
-      label === messages.common.close,
-  )
 }

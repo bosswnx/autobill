@@ -1,11 +1,19 @@
+import { ChevronRight } from 'lucide-react'
 import { useI18n } from '../i18n'
 import { useChartScrub } from '../lib/chartScrub'
 import { formatYuan } from '../lib/money'
-import { formatShare, type SeriesPoint, type TagAmount } from '../lib/stats'
-import type { CSSProperties } from 'react'
+import { formatShare, type SeriesPoint, type TagSlice } from '../lib/stats'
+import type { CSSProperties, ReactNode } from 'react'
 import { TagChip } from './TagChip'
 
 const CHART_TOUCH = 'touch-pan-y select-none'
+
+// Keep the end labels inside the plot on narrow screens.
+function amountAnchor(position: number): string {
+  if (position < 15) return 'left-0'
+  if (position > 85) return 'right-0'
+  return 'left-1/2 -translate-x-1/2'
+}
 
 function formatChartYuan(cents: number): string {
   return formatYuan(cents, { sign: cents < 0 ? 'auto' : 'never' })
@@ -19,18 +27,18 @@ export function BarChart({
   color: string
 }) {
   const max = Math.max(0, ...points.map((point) => point.cents))
-  const scrub = useChartScrub(points.length)
-  const hover = scrub.index !== null ? points[scrub.index] ?? null : null
+  const { index: scrubIndex, ref, pointerProps } = useChartScrub(points.length)
+  const hover = scrubIndex !== null ? points[scrubIndex] ?? null : null
   const shown = hover ?? tallest(points)
 
   return (
     <div>
       <div
-        ref={scrub.ref}
+        ref={ref}
         className={`flex h-36 items-end gap-[2px] overflow-visible pt-5 ${CHART_TOUCH}`}
-        {...scrub.pointerProps}
+        {...pointerProps}
       >
-        {points.map((point) => {
+        {points.map((point, index) => {
           const ratio = max > 0 ? point.cents / max : 0
           const active = shown?.key === point.key
           const bar = ratio > 0 ? Math.max(ratio * 124, 4) : 0
@@ -41,7 +49,7 @@ export function BarChart({
               className="pointer-events-none relative flex h-full min-w-0 flex-1 items-end"
             >
               {active && (hover !== null || point.cents > 0) ? (
-                <span className="absolute bottom-full left-1/2 z-10 mb-1 -translate-x-1/2 whitespace-nowrap text-[11px] tabular-nums text-muted">
+                <span className={`absolute bottom-full z-10 mb-1 whitespace-nowrap text-[11px] tabular-nums text-muted ${amountAnchor(((index + 0.5) / points.length) * 100)}`}>
                   {formatYuan(point.cents, { sign: 'never' })}
                 </span>
               ) : null}
@@ -64,13 +72,13 @@ export function BarChart({
 
 export function LineChart({ points, color }: { points: SeriesPoint[]; color: string }) {
   const { t } = useI18n()
-  const scrub = useChartScrub(points.length)
+  const { index: scrubIndex, ref, pointerProps } = useChartScrub(points.length)
   if (points.length === 0) {
     return <p className="py-10 text-center text-sm text-muted">{t.stats.noData}</p>
   }
 
   const hover =
-    scrub.index !== null && scrub.index < points.length ? scrub.index : null
+    scrubIndex !== null && scrubIndex < points.length ? scrubIndex : null
   const values = points.map((point) => point.cents)
   const lo = Math.min(...values)
   const hi = Math.max(...values)
@@ -112,9 +120,9 @@ export function LineChart({ points, color }: { points: SeriesPoint[]; color: str
   return (
     <div>
       <div
-        ref={scrub.ref}
+        ref={ref}
         className={`relative h-36 overflow-visible ${CHART_TOUCH}`}
-        {...scrub.pointerProps}
+        {...pointerProps}
       >
         <svg
           viewBox={`0 0 ${width} ${height}`}
@@ -196,7 +204,7 @@ function LineMark({
       <div className="absolute" style={{ left: `${x}%`, top: `${y}%` }}>
         <div className="-translate-x-1/2 -translate-y-1/2">
           {amount ? (
-            <div className="absolute bottom-full left-1/2 mb-1.5 -translate-x-1/2 whitespace-nowrap text-[11px] tabular-nums text-muted">
+            <div className={`absolute bottom-full mb-1.5 whitespace-nowrap text-[11px] tabular-nums text-muted ${amountAnchor(x)}`}>
               {amount}
             </div>
           ) : null}
@@ -208,94 +216,90 @@ function LineMark({
 }
 
 export function TagAmountList({
-  items,
-  empty,
+  slice,
   onSelectTag,
-  selectLabel,
-  shareTotal,
-  remainderCents = 0,
+  onUntagged,
   remainderLabel,
 }: {
-  items: TagAmount[]
-  empty: string
-  onSelectTag?: (id: string) => void
-  selectLabel?: (name: string) => string
-  shareTotal?: number
-  remainderCents?: number
-  remainderLabel?: string
+  slice: TagSlice
+  onSelectTag: (id: string) => void
+  onUntagged?: () => void
+  remainderLabel: string
 }) {
-  const showRemainder = remainderCents > 0
-  if (items.length === 0 && !showRemainder) {
-    return <p className="py-6 text-sm text-muted">{empty}</p>
-  }
-  const showShare = shareTotal != null && shareTotal > 0
-  const max = showShare ? shareTotal : (items[0]?.cents ?? remainderCents)
+  const { t } = useI18n()
   return (
-    <div className="grid w-full grid-cols-[max-content_minmax(0,1fr)_max-content] items-center gap-x-3 gap-y-1.5">
-      {items.map((item) => {
-        const row = (
-          <>
-            <div className="flex items-center justify-end">
-              <TagChip tag={item.tag} />
-            </div>
-            <AmountBar cents={item.cents} max={max} color={item.tag.color} />
-            <AmountCell cents={item.cents} shareTotal={showShare ? shareTotal : undefined} />
-          </>
-        )
-        if (!onSelectTag) {
-          return (
-            <div key={item.tag.id} className="col-span-3 grid grid-cols-subgrid items-center py-1">
-              {row}
-            </div>
-          )
-        }
-        return (
-          <button
-            key={item.tag.id}
-            type="button"
-            aria-label={selectLabel?.(item.tag.name)}
-            onClick={() => onSelectTag(item.tag.id)}
-            className="col-span-3 -mx-1.5 grid grid-cols-subgrid items-center rounded-md px-1.5 py-1 text-left hover:bg-hover"
-          >
-            {row}
-          </button>
-        )
-      })}
-      {showRemainder ? (
-        <div className="col-span-3 grid grid-cols-subgrid items-center py-1">
-          <div className="flex items-center justify-end">
-            <span className="px-1.5 py-0.5 text-xs text-muted">{remainderLabel}</span>
-          </div>
-          <AmountBar cents={remainderCents} max={max} color="var(--color-chart-asset)" />
-          <AmountCell cents={remainderCents} shareTotal={showShare ? shareTotal : undefined} />
-        </div>
-      ) : null}
+    <div className="flex flex-col">
+      {slice.items.map(({ tag, cents, count }) => (
+        <CoverageRow
+          key={tag.id}
+          label={<TagChip tag={tag} size="sm" />}
+          title={t.stats.drillTag(tag.name)}
+          cents={cents}
+          count={count}
+          total={slice.total}
+          color={tag.color}
+          onClick={() => onSelectTag(tag.id)}
+        />
+      ))}
+      {slice.remainderCount > 0 && (
+        <CoverageRow
+          label={<span className="text-xs text-muted">{remainderLabel}</span>}
+          cents={slice.remainderCents}
+          count={slice.remainderCount}
+          total={slice.total}
+          color="var(--color-chart-asset)"
+          onClick={onUntagged}
+        />
+      )}
     </div>
   )
 }
 
-function AmountBar({ cents, max, color }: { cents: number; max: number; color: string }) {
-  return (
-    <div className="h-2 overflow-hidden rounded-full bg-hover">
-      <div
-        className="amount-bar-fill h-full rounded-full"
-        style={{
-          width: `${max > 0 ? (cents / max) * 100 : 0}%`,
-          '--bar-color': color,
-        } as CSSProperties}
-      />
-    </div>
+function CoverageRow({
+  label, title, cents, count, total, color, onClick,
+}: {
+  label: ReactNode
+  title?: string
+  cents: number
+  count: number
+  total: number
+  color: string
+  onClick?: () => void
+}) {
+  const { locale } = useI18n()
+  const content = (
+    <>
+      <span className="flex w-full items-center justify-between gap-2">
+        <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 [overflow-wrap:anywhere]">
+          {label}
+          <span className="text-xs text-muted">
+            {locale === 'zh' ? `${count} 笔` : `${count} ${count === 1 ? 'entry' : 'entries'}`}
+          </span>
+        </span>
+        <span className="flex shrink-0 items-baseline gap-1.5 tabular-nums">
+          <span className="text-sm">{formatYuan(cents)}</span>
+          <span className="w-12 text-right text-xs text-muted">{formatShare(cents, total)}</span>
+          {onClick && <ChevronRight size={13} className="self-center text-muted min-[520px]:hidden" />}
+        </span>
+      </span>
+      <span className="block h-1.5 w-full overflow-hidden rounded-full bg-hover">
+        <span
+          className="amount-bar-fill block h-full rounded-full"
+          style={{
+            width: `${total > 0 ? (cents / total) * 100 : 0}%`,
+            '--bar-color': color,
+          } as CSSProperties}
+        />
+      </span>
+    </>
   )
-}
-
-function AmountCell({ cents, shareTotal }: { cents: number; shareTotal?: number }) {
-  return (
-    <span className="flex items-baseline justify-end gap-2 text-left tabular-nums text-xs text-muted">
-      <span>{formatYuan(cents, { sign: 'never' })}</span>
-      {shareTotal != null ? (
-        <span className="w-11 text-right text-faint">{formatShare(cents, shareTotal)}</span>
-      ) : null}
-    </span>
+  const base = '-mx-2 flex flex-col gap-1.5 rounded-md px-2 py-2 text-left'
+  return onClick ? (
+    <button type="button" title={title} onClick={onClick} className={`${base} hover:bg-hover`}>
+      {content}
+    </button>
+  ) : (
+    <div className={base}>{content}</div>
   )
 }
 
