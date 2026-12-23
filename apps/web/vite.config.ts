@@ -17,7 +17,6 @@ export default defineConfig({
         codeSplitting: {
           groups: [
             { name: 'react-runtime', test: /node_modules\/(react|react-dom|scheduler)\// },
-            { name: 'storage', test: /node_modules\/dexie\// },
           ],
         },
       },
@@ -26,5 +25,10 @@ export default defineConfig({
   server: {
     host: '127.0.0.1',
     port: 5173,
+    proxy: {
+      '/v1': 'http://127.0.0.1:8787',
+      '/mcp': 'http://127.0.0.1:8787',
+      '/healthz': 'http://127.0.0.1:8787',
+    },
   },
 })

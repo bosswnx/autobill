@@ -1,8 +1,4 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-
-export function spaceKey(userToken: string, pepper: string): string {
-  return createHmac('sha256', pepper).update(userToken, 'utf8').digest('hex')
-}
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 
 export function hashSecret(value: string): string {
   return createHash('sha256').update(value, 'utf8').digest('hex')

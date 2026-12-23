@@ -1,7 +1,7 @@
 import { expandLinkedTags, type Tag } from '@autobill/shared'
 import { Plus, Search, X } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import { createTag } from '../db/mutations'
+import { createTag } from '../mutations'
 import { useBookEntries } from '../hooks/useLedger'
 import { useI18n } from '../i18n'
 import { displayTags, suggestedTagIds } from '../lib/tagSuggestions'
@@ -9,7 +9,6 @@ import { sortByUsage } from '../lib/tags'
 import { TagChip } from './TagChip'
 
 type Props = {
-  bookId: string
   tags: Tag[]
   usage: Record<string, number>
   note: string
@@ -18,13 +17,13 @@ type Props = {
   onBusy: (busy: boolean) => void
 }
 
-export function EntryTags({ bookId, tags, usage, note, value, onChange, onBusy }: Props) {
+export function EntryTags({ tags, usage, note, value, onChange, onBusy }: Props) {
   const { t } = useI18n()
   const [query, setQuery] = useState('')
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
   const [expanded, setExpanded] = useState(false)
-  const entries = useBookEntries(bookId)
+  const entries = useBookEntries()
   const suggested = useMemo(() => suggestedTagIds(note, entries, tags), [note, entries, tags])
   const sorted = useMemo(() => displayTags(sortByUsage(tags, usage)), [tags, usage])
   const name = query.trim()
@@ -58,7 +57,7 @@ export function EntryTags({ bookId, tags, usage, note, value, onChange, onBusy }
     onBusy(true)
     setBusy(true)
     try {
-      const tag = await createTag(bookId, name)
+      const tag = await createTag(name)
       choose(tag.id)
     } catch {
       setFailed(true)

@@ -1,14 +1,10 @@
 import type { AssistantDevice, AssistantRequest } from '@autobill/shared'
 import { Bot, Check, ChevronRight, Copy, Eye, EyeOff, Plus, RefreshCw } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import { ApiError, assistantApi, refreshLedger, refreshPending } from '../api'
 import { Overlay } from '../components/Overlay'
-import type { SyncMeta } from '../db/database'
 import { useI18n } from '../i18n'
 import { assistantText } from '../i18n/assistant'
-import { assistantApi, refreshPending } from '../sync/assistant'
-import { SyncApiError } from '../sync/api'
-import { unsyncedChanges } from '../sync/apply'
-import { getSyncUi, runSync } from '../sync/engine'
 
 type Dialog =
   | { kind: 'issue' }
@@ -123,7 +119,7 @@ function Review({ request }: { request: AssistantRequest }) {
   )
 }
 
-export function AssistantPanel({ session, pending }: { session: SyncMeta; pending: number }) {
+export function AssistantPanel({ pending }: { pending: number }) {
   const { t: ui, locale } = useI18n()
   const t = assistantText[locale]
   const [data, setData] = useState<Data>()
@@ -134,14 +130,12 @@ export function AssistantPanel({ session, pending }: { session: SyncMeta; pendin
   const [loadFailed, setLoadFailed] = useState(false)
   const [status, setStatus] = useState('')
   const [revision, reload] = useState(0)
-  const { serverUrl, deviceToken } = session
-  const endpoint = serverUrl.replace(/\/+$/, '') + '/mcp'
+  const endpoint = window.location.origin + '/mcp'
   useEffect(() => {
     let cancelled = false
-    const auth = { serverUrl, deviceToken }
     void Promise.all([
-      assistantApi<{ devices: AssistantDevice[] }>(auth, 'devices'),
-      assistantApi<{ requests: AssistantRequest[] }>(auth, 'requests'),
+      assistantApi<{ devices: AssistantDevice[] }>('devices'),
+      assistantApi<{ requests: AssistantRequest[] }>('requests'),
     ])
       .then(([{ devices }, { requests }]) => {
         if (cancelled) return
@@ -154,7 +148,7 @@ export function AssistantPanel({ session, pending }: { session: SyncMeta; pendin
     return () => {
       cancelled = true
     }
-  }, [serverUrl, deviceToken, pending, revision])
+  }, [pending, revision])
 
   function refresh() {
     reload((value) => value + 1)
@@ -172,31 +166,22 @@ export function AssistantPanel({ session, pending }: { session: SyncMeta; pendin
     setError('')
     try {
       if (dialog.kind === 'issue') {
-        const { token } = await assistantApi<{ token: string }>(session, 'devices', { name: name.trim() })
+        const { token } = await assistantApi<{ token: string }>('devices', { name: name.trim() })
         show({ kind: 'token', token })
       } else if (dialog.kind === 'revoke') {
-        await assistantApi(session, 'devices/' + encodeURIComponent(dialog.device.id) + '/revoke', {})
+        await assistantApi('devices/' + encodeURIComponent(dialog.device.id) + '/revoke', {})
         show(null)
       } else if (dialog.kind === 'review' && decision) {
-        if (decision === 'approve') {
-          // Send outstanding local edits first. The server will expire a
-          // preview that was prepared against a different ledger revision.
-          await runSync()
-          if (getSyncUi().syncing || getSyncUi().lastError || (await unsyncedChanges()).length) {
-            setError(ui.sync.errors.failed)
-            return
-          }
-        }
-        await assistantApi(session, 'requests/' + encodeURIComponent(dialog.request.id) + '/decision', {
+        await assistantApi('requests/' + encodeURIComponent(dialog.request.id) + '/decision', {
           decision,
         })
         show(null)
         setStatus(decision === 'approve' ? t.status.approved : t.status.rejected)
-        if (decision === 'approve') await runSync()
+        if (decision === 'approve') await refreshLedger()
       }
     } catch (err) {
       if (
-        err instanceof SyncApiError &&
+        err instanceof ApiError &&
         ['expired', 'stale', 'approved', 'rejected', 'not_found'].includes(err.code)
       ) {
         show(null)

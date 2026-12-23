@@ -1,95 +1,63 @@
-import { APPROVAL_SCHEMA } from './mcp/approval-schema.ts'
+import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import type { Change, EntityType, Syncable } from '@autobill/shared'
-import { incomingWins } from '@autobill/shared'
+import type { Book, EntityType, LedgerRecord } from '@autobill/shared'
+import { APPROVAL_SCHEMA } from './mcp/approval-schema.ts'
 
 const require = createRequire(import.meta.url)
 const Database = require('better-sqlite3') as typeof import('better-sqlite3')
-
 type Sqlite = import('better-sqlite3').Database
 
+// The single ledger row owns the only permissible book ID. Derive the FK
+// from the payload, so no caller can give a row two different owners.
 const SCHEMA = `
-PRAGMA journal_mode = WAL;
-PRAGMA busy_timeout = 5000;
-PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS ledger (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  book_id TEXT NOT NULL UNIQUE,
+  version INTEGER NOT NULL DEFAULT 0
+);
 
-CREATE TABLE IF NOT EXISTS spaces (
+CREATE TABLE IF NOT EXISTS ledger_entities (
+  id TEXT PRIMARY KEY NOT NULL,
+  entity TEXT NOT NULL CHECK (entity IN ('book', 'entry', 'tag', 'subscription', 'account', 'category')),
+  payload TEXT NOT NULL CHECK (id IS json_extract(payload, '$.id')),
+  book_id TEXT GENERATED ALWAYS AS (
+    CASE WHEN entity = 'book' THEN id ELSE json_extract(payload, '$.bookId') END
+  ) STORED NOT NULL REFERENCES ledger(book_id),
+  rev INTEGER GENERATED ALWAYS AS (json_extract(payload, '$.rev')) STORED NOT NULL,
+  updated_at TEXT GENERATED ALWAYS AS (json_extract(payload, '$.updatedAt')) STORED NOT NULL,
+  deleted_at TEXT GENERATED ALWAYS AS (json_extract(payload, '$.deletedAt')) STORED,
+  CHECK (entity <> 'book' OR COALESCE(deleted_at, '') = '')
+);
+CREATE INDEX IF NOT EXISTS ledger_by_type ON ledger_entities(entity, updated_at);
+
+CREATE TRIGGER IF NOT EXISTS ledger_inserted AFTER INSERT ON ledger_entities
+BEGIN
+  UPDATE ledger SET version = version + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS ledger_updated AFTER UPDATE ON ledger_entities
+BEGIN
+  UPDATE ledger SET version = version + 1;
+END;
+
+CREATE TABLE IF NOT EXISTS assistant_tokens (
   id TEXT PRIMARY KEY,
-  space_key TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
   created_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS devices (
-  id TEXT PRIMARY KEY,
-  space_id TEXT NOT NULL REFERENCES spaces(id),
-  device_id TEXT NOT NULL,
-  name TEXT NOT NULL,
-  token_hash TEXT NOT NULL UNIQUE,
-  scope TEXT NOT NULL DEFAULT 'legacy',
-  created_at TEXT NOT NULL,
-  last_seen TEXT NOT NULL,
-  UNIQUE(space_id, device_id)
-);
-
-CREATE TABLE IF NOT EXISTS mcp_receipts (
-  space_id TEXT NOT NULL REFERENCES spaces(id),
+CREATE TABLE IF NOT EXISTS assistant_receipts (
   device_id TEXT NOT NULL,
   request_id TEXT NOT NULL,
   payload TEXT NOT NULL,
   entry_id TEXT NOT NULL,
-  PRIMARY KEY (space_id, device_id, request_id)
+  PRIMARY KEY (device_id, request_id)
 );
-
-CREATE TABLE IF NOT EXISTS changes (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-  id TEXT NOT NULL UNIQUE,
-  space_id TEXT NOT NULL REFERENCES spaces(id),
-  book_id TEXT NOT NULL,
-  entity TEXT NOT NULL,
-  entity_id TEXT NOT NULL,
-  rev INTEGER NOT NULL,
-  payload TEXT NOT NULL,
-  device_id TEXT NOT NULL,
-  created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS changes_space_seq ON changes(space_id, seq);
-
-CREATE TABLE IF NOT EXISTS entities (
-  id TEXT PRIMARY KEY,
-  space_id TEXT NOT NULL REFERENCES spaces(id),
-  entity TEXT NOT NULL,
-  book_id TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  rev INTEGER NOT NULL,
-  deleted_at TEXT,
-  payload TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS entities_space_book ON entities(space_id, entity, deleted_at);
 `
-
-export type SpaceRow = {
-  id: string
-  space_key: string
-  created_at: string
-}
-
-export type DeviceRow = {
-  id: string
-  space_id: string
-  device_id: string
-  name: string
-  token_hash: string
-  scope: 'web' | 'assistant' | 'legacy'
-  created_at: string
-  last_seen: string
-}
 
 export type EntityRow = {
   id: string
-  space_id: string
-  entity: string
+  entity: EntityType
   book_id: string
   updated_at: string
   rev: number
@@ -97,212 +65,157 @@ export type EntityRow = {
   payload: string
 }
 
-export type StoredChange = Change & { seq: number }
-
 let db: Sqlite
 
-export function openDb(path: string): Sqlite {
-  db = new Database(path)
-  db.exec(SCHEMA)
-  // Old tokens were interchangeable. Neither their name nor their device ID
-  // establishes whether a human or an assistant possesses them.
-  if (!db.prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name = 'scope'").get()) {
-    db.exec("ALTER TABLE devices ADD COLUMN scope TEXT NOT NULL DEFAULT 'legacy'")
+function hasTable(conn: Sqlite, name: string) {
+  return Boolean(conn.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(name))
+}
+
+// Read the old tables once, leaving the original data (including other
+// accounts) untouched. No legacy device, user or space can select a book
+// once the new ledger has been initialized.
+function initialize(conn: Sqlite, importBookId?: string) {
+  const existing = conn.prepare('SELECT book_id FROM ledger').pluck().get()
+  if (existing) {
+    if (importBookId && importBookId !== existing) {
+      throw new Error('AUTOBILL_IMPORT_BOOK_ID does not match the initialized ledger.')
+    }
+    if (!conn.prepare("SELECT 1 FROM ledger_entities WHERE entity = 'book' AND id = ?").get(existing)) {
+      throw new Error('Missing ledger metadata. Restore the database from backup.')
+    }
+    return
   }
-  db.exec(APPROVAL_SCHEMA)
-  return db
+
+  const legacy = hasTable(conn, 'entities')
+  const books = legacy
+    ? conn.prepare(`
+        SELECT id, space_id FROM entities
+        WHERE entity = 'book' AND COALESCE(deleted_at, '') = ''
+      `).all() as { id: string; space_id: string }[]
+    : []
+  if (books.length > 1 && !importBookId) {
+    throw new Error('Multiple legacy books found. Set AUTOBILL_IMPORT_BOOK_ID to the book to keep.')
+  }
+  const source = importBookId ? books.find((row) => row.id === importBookId) : books[0]
+  if (importBookId && !source) {
+    throw new Error('AUTOBILL_IMPORT_BOOK_ID did not match an active legacy book.')
+  }
+  if (!source) {
+    if (legacy && conn.prepare("SELECT 1 FROM entities WHERE COALESCE(deleted_at, '') = '' LIMIT 1").get()) {
+      throw new Error('Active legacy data without a book. Restore the original book before upgrading.')
+    }
+    const now = new Date().toISOString()
+    const book: Book = {
+      id: randomUUID(),
+      name: '日常',
+      currency: 'CNY',
+      openingBalanceCents: 0,
+      rev: 1,
+      createdAt: now,
+      updatedAt: now,
+      deletedAt: null,
+    }
+    conn.prepare('INSERT INTO ledger(singleton, book_id) VALUES (1, ?)').run(book.id)
+    conn.prepare("INSERT INTO ledger_entities(id, entity, payload) VALUES (?, 'book', ?)").run(
+      book.id,
+      JSON.stringify(book),
+    )
+    return
+  }
+
+  conn.prepare('INSERT INTO ledger(singleton, book_id) VALUES (1, ?)').run(source.id)
+  conn.prepare(`
+    INSERT INTO ledger_entities (id, entity, payload)
+    SELECT id, entity, payload FROM entities WHERE space_id = ? AND book_id = ?
+  `).run(source.space_id, source.id)
+  if (!conn.prepare("SELECT 1 FROM ledger_entities WHERE entity = 'book' AND id = ?").get(source.id)) {
+    throw new Error('Invalid legacy book metadata. Restore the original book before upgrading.')
+  }
+
+  // Web and unscoped credentials must never become assistant credentials.
+  if (conn.prepare("SELECT 1 FROM pragma_table_info('devices') WHERE name = 'scope'").get()) {
+    conn.prepare(`
+      INSERT INTO assistant_tokens (id, name, token_hash, created_at)
+      SELECT device_id, name, token_hash, created_at FROM devices
+      WHERE space_id = ? AND scope = 'assistant'
+    `).run(source.space_id)
+  }
+  if (hasTable(conn, 'mcp_receipts')) {
+    // Preserve insertion order for immediate corrections and retries, including
+    // receipts for soft-deleted entries.
+    conn.prepare(`
+      INSERT INTO assistant_receipts (device_id, request_id, payload, entry_id)
+      SELECT device_id, request_id, r.payload, entry_id FROM mcp_receipts r
+      JOIN ledger_entities e ON e.id = r.entry_id AND e.entity = 'entry'
+      WHERE r.space_id = ? ORDER BY r.rowid
+    `).run(source.space_id)
+  }
+  if (hasTable(conn, 'assistant_requests')) {
+    // A preview from the old version cannot authorize a write after migration.
+    conn.prepare(`
+      INSERT INTO assistant_reviews (
+        id, device_id, device_name, base_version, reason, actions, preview,
+        status, created_at, expires_at, decided_at
+      )
+      SELECT id, device_id, device_name, 0, reason, actions, preview,
+        CASE status WHEN 'pending' THEN 'stale' ELSE status END,
+        created_at, expires_at, decided_at
+      FROM assistant_requests
+      WHERE space_id = ? AND book_id = ? AND device_id IN (SELECT id FROM assistant_tokens)
+    `).run(source.space_id, source.id)
+  }
+}
+
+export function openDb(path: string, importBookId?: string): Sqlite {
+  const conn = new Database(path)
+  try {
+    conn.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;')
+    conn.transaction(() => {
+      conn.exec(SCHEMA)
+      conn.exec(APPROVAL_SCHEMA)
+      initialize(conn, importBookId)
+    }).immediate()
+    db = conn
+    return conn
+  } catch (error) {
+    conn.close()
+    throw error
+  }
 }
 
 export function getDb(): Sqlite {
   return db
 }
 
-export function findSpaceByKey(spaceKey: string): SpaceRow | undefined {
-  return db.prepare('SELECT * FROM spaces WHERE space_key = ?').get(spaceKey) as SpaceRow | undefined
+export function ledgerVersion(): number {
+  return db.prepare('SELECT version FROM ledger').pluck().get() as number
 }
 
-export function insertSpace(row: SpaceRow): void {
-  db.prepare('INSERT INTO spaces (id, space_key, created_at) VALUES (?, ?, ?)').run(
-    row.id,
-    row.space_key,
-    row.created_at,
-  )
+export function readBook(): Book {
+  const payload = db.prepare("SELECT payload FROM ledger_entities WHERE entity = 'book'").pluck().get()
+  if (typeof payload !== 'string') throw new Error('Missing ledger metadata.')
+  return JSON.parse(payload) as Book
 }
 
-export function findDeviceByTokenHash(tokenHash: string): DeviceRow | undefined {
-  return db.prepare('SELECT * FROM devices WHERE token_hash = ?').get(tokenHash) as DeviceRow | undefined
-}
-
-export function upsertDevice(row: DeviceRow): void {
-  db.prepare(
-    `INSERT INTO devices (id, space_id, device_id, name, token_hash, created_at, last_seen, scope)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(space_id, device_id) DO UPDATE SET
-       name = excluded.name,
-       scope = excluded.scope,
-       token_hash = excluded.token_hash,
-       last_seen = excluded.last_seen`,
-  ).run(
-    row.id,
-    row.space_id,
-    row.device_id,
-    row.name,
-    row.token_hash,
-    row.created_at,
-    row.last_seen,
-    row.scope,
-  )
-}
-
-export function touchDevice(id: string, at: string): void {
-  db.prepare('UPDATE devices SET last_seen = ? WHERE id = ?').run(at, id)
-}
-
-export function listEntityRows(spaceId: string, entity: EntityType): EntityRow[] {
+export function listEntityRows(entity: EntityType): EntityRow[] {
   return db
-    .prepare(
-      `SELECT * FROM entities
-       WHERE space_id = ? AND entity = ?
-       ORDER BY updated_at ASC`,
-    )
-    .all(spaceId, entity) as EntityRow[]
+    .prepare('SELECT * FROM ledger_entities WHERE entity = ? ORDER BY updated_at ASC')
+    .all(entity) as EntityRow[]
 }
 
 export function getEntityRow(id: string): EntityRow | undefined {
-  return db.prepare('SELECT * FROM entities WHERE id = ?').get(id) as EntityRow | undefined
+  return db.prepare('SELECT * FROM ledger_entities WHERE id = ?').get(id) as EntityRow | undefined
 }
 
-export function cloudBookId(spaceId: string): string | null {
-  const row = db
-    .prepare(
-      `SELECT id FROM entities
-       WHERE space_id = ? AND entity = 'book' AND (deleted_at IS NULL OR deleted_at = '')
-       ORDER BY updated_at ASC
-       LIMIT 1`,
-    )
-    .get(spaceId) as { id: string } | undefined
-  return row?.id ?? null
-}
-
-export function hasCloudData(spaceId: string): boolean {
-  const row = db
-    .prepare(
-      `SELECT 1 AS ok FROM entities
-       WHERE space_id = ? AND entity = 'book' AND (deleted_at IS NULL OR deleted_at = '')
-       LIMIT 1`,
-    )
-    .get(spaceId) as { ok: number } | undefined
-  return Boolean(row)
-}
-
-export function replaceSpace(spaceId: string): void {
-  db.prepare('DELETE FROM assistant_requests WHERE space_id = ?').run(spaceId)
-  db.prepare('DELETE FROM mcp_receipts WHERE space_id = ?').run(spaceId)
-  db.prepare('DELETE FROM changes WHERE space_id = ?').run(spaceId)
-  db.prepare('DELETE FROM entities WHERE space_id = ?').run(spaceId)
-}
-
-export function insertChange(spaceId: string, change: Change): number {
-  const result = db
-    .prepare(
-      `INSERT INTO changes (id, space_id, book_id, entity, entity_id, rev, payload, device_id, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      change.id,
-      spaceId,
-      change.bookId,
-      change.entity,
-      change.entityId,
-      change.rev,
-      JSON.stringify(change.payload),
-      change.deviceId,
-      change.createdAt,
-    )
-  return Number(result.lastInsertRowid)
-}
-
-export function changeSeq(id: string): number | undefined {
-  const row = db.prepare('SELECT seq FROM changes WHERE id = ?').get(id) as { seq: number } | undefined
-  return row?.seq
-}
-
-export function changesAfter(spaceId: string, cursor: number): StoredChange[] {
-  const rows = db
-    .prepare(
-      `SELECT seq, id, book_id AS bookId, entity, entity_id AS entityId, rev, payload, device_id AS deviceId, created_at AS createdAt
-       FROM changes
-       WHERE space_id = ? AND seq > ?
-       ORDER BY seq ASC`,
-    )
-    .all(spaceId, cursor) as Array<{
-    seq: number
-    id: string
-    bookId: string
-    entity: EntityType
-    entityId: string
-    rev: number
-    payload: string
-    deviceId: string
-    createdAt: string
-  }>
-  return rows.map((row) => ({
-    seq: row.seq,
-    id: row.id,
-    bookId: row.bookId,
-    entity: row.entity,
-    entityId: row.entityId,
-    rev: row.rev,
-    payload: JSON.parse(row.payload) as unknown,
-    deviceId: row.deviceId,
-    createdAt: row.createdAt,
-  }))
-}
-
-export function maxSeq(spaceId: string): number {
-  const row = db.prepare('SELECT MAX(seq) AS seq FROM changes WHERE space_id = ?').get(spaceId) as {
-    seq: number | null
-  }
-  return row.seq ?? 0
-}
-
-export function applyEntity(spaceId: string, change: Change): void {
-  const payload = change.payload
-  if (!payload || typeof payload !== 'object') return
-  const body = payload as Syncable
-  const current = db
-    .prepare('SELECT updated_at AS updatedAt, rev, space_id, entity FROM entities WHERE id = ?')
-    .get(body.id) as { updatedAt: string; rev: number; space_id: string; entity: string } | undefined
-  if (current && (current.space_id !== spaceId || current.entity !== change.entity)) {
-    throw new Error('invalid_change')
-  }
-
-  if (!incomingWins(body, current)) return
-
-  const bookId = 'bookId' in body && typeof body.bookId === 'string' ? body.bookId : body.id
-  db.prepare(
-    `INSERT INTO entities (id, space_id, entity, book_id, updated_at, rev, deleted_at, payload)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(id) DO UPDATE SET
-       space_id = excluded.space_id,
-       entity = excluded.entity,
-       book_id = excluded.book_id,
-       updated_at = excluded.updated_at,
-       rev = excluded.rev,
-       deleted_at = excluded.deleted_at,
-       payload = excluded.payload`,
-  ).run(
-    body.id,
-    spaceId,
-    change.entity,
-    bookId,
-    body.updatedAt,
-    body.rev,
-    body.deletedAt ?? null,
-    JSON.stringify(body),
-  )
+export function putEntity<T extends LedgerRecord>(entity: EntityType, payload: T): void {
+  const result = db.prepare(`
+    INSERT INTO ledger_entities(id, entity, payload) VALUES (?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET payload = excluded.payload
+    WHERE ledger_entities.entity = excluded.entity
+  `).run(payload.id, entity, JSON.stringify(payload))
+  if (result.changes !== 1) throw new Error('conflicting entity id')
 }
 
 export function withTxn<T>(fn: () => T): T {
-  return db.transaction(fn)()
+  return db.transaction(fn).immediate()
 }

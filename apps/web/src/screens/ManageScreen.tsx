@@ -17,7 +17,7 @@ type Props = {
 export function ManageScreen({ book, tags, usage, onFilterTag }: Props) {
   const { t } = useI18n()
   const [tab, setTab] = useState<Tab>('tags')
-  const subscriptions = useSubscriptions(book.id)
+  const subscriptions = useSubscriptions()
   const tabs = [
     { id: 'tags' as const, label: t.manage.tags },
     { id: 'subscriptions' as const, label: t.manage.subscriptions },
@@ -57,7 +57,7 @@ export function ManageScreen({ book, tags, usage, onFilterTag }: Props) {
       </header>
 
       {tab === 'tags' ? (
-        <TagsScreen bookId={book.id} tags={tags} usage={usage} onFilterTag={onFilterTag} />
+        <TagsScreen tags={tags} usage={usage} onFilterTag={onFilterTag} />
       ) : (
         <SubscriptionsScreen book={book} tags={tags} usage={usage} subscriptions={subscriptions} />
       )}

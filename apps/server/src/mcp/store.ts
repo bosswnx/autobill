@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type {
   Book,
-  Change,
   EntityType,
   Entry,
   EntryType,
@@ -10,7 +9,7 @@ import type {
   Subscription,
   SubscriptionCadence,
   SubscriptionTime,
-  Syncable,
+  LedgerRecord,
   Tag,
   TagFilter,
 } from '@autobill/shared'
@@ -20,15 +19,16 @@ import {
   indexReturns,
   isLinkedReturn,
   isReimbursement,
+  nextOccurrenceOf,
   projectLedger,
+  resolveCadence,
   returnTotals,
   TAG_COLOR_PALETTE,
   validateEntryChange,
 } from '@autobill/shared'
-import { applyEntity, cloudBookId, getEntityRow, insertChange, listEntityRows, withTxn } from '../db.ts'
+import { getEntityRow, listEntityRows, putEntity, readBook, withTxn } from '../db.ts'
 import { dateBounds, isoFrom } from './dates.ts'
 export { isoFrom } from './dates.ts'
-import { nextOccurrenceOf, resolveCadence } from './schedule.ts'
 import {
   buildPeriodStats,
   inMonth,
@@ -42,12 +42,9 @@ import {
 } from './stats.ts'
 
 export type Agent = {
-  spaceId: string
   deviceKey: string
   credentialKey?: string
 }
-
-const DEFAULT_BOOK_NAME = '日常'
 
 type EntryDetails = Entry & {
   amountYuan: number
@@ -80,77 +77,53 @@ export function nowIso(): string {
 /* reads                                                              */
 /* ------------------------------------------------------------------ */
 
-function payloads<T>(spaceId: string, entity: EntityType): T[] {
-  return listEntityRows(spaceId, entity).map((row) => JSON.parse(row.payload) as T)
+function payloads<T>(entity: EntityType): T[] {
+  return listEntityRows(entity).map((row) => JSON.parse(row.payload) as T)
 }
 
 function alive<T extends { deletedAt: string | null }>(rows: T[]): T[] {
   return rows.filter((row) => !row.deletedAt)
 }
 
-export function getBook(agent: Agent): Book | undefined {
-  // Prefer the book the sync server itself calls canonical, so MCP writes land
-  // in the same book a device merges to.
-  const canonical = cloudBookId(agent.spaceId)
-  if (canonical) {
-    const row = getEntityRow(canonical)
-    if (row) {
-      const book = JSON.parse(row.payload) as Book
-      if (!book.deletedAt) return book
-    }
-  }
-  return alive(payloads<Book>(agent.spaceId, 'book')).sort((a, b) =>
-    a.createdAt.localeCompare(b.createdAt),
-  )[0]
+export function getBook(_agent: Agent): Book {
+  return readBook()
 }
 
-export function ensureBook(agent: Agent): Book {
-  const book = getBook(agent)
-  if (book) return book
-  const now = nowIso()
-  const created: Book = {
-    id: randomUUID(),
-    name: DEFAULT_BOOK_NAME,
-    currency: 'CNY',
-    openingBalanceCents: 0,
-    rev: 0,
-    createdAt: now,
-    updatedAt: now,
-    deletedAt: null,
-  }
-  return write(agent, 'book', created, created.id)
-}
-
-// Read old and new snapshots through the same projection as the Web client.
-// Keep tombstones until after projection so deleted legacy tags stay deleted.
-export function ledger(
-  agent: Agent,
-  bookId = getBook(agent)?.id ?? '',
-  rows = payloads<LegacyEntry>(agent.spaceId, 'entry'),
-) {
-  const bookEntries = rows.filter((entry) => entry.bookId === bookId)
-  if (bookEntries.some((entry) => !entry.currency)) {
-    const currency = getBook(agent)?.currency ?? 'CNY'
-    for (const entry of bookEntries) entry.currency ||= currency
-  }
+function snapshot(book: Book, rows: LegacyEntry[]) {
+  const bookId = book.id
+  for (const entry of rows) entry.currency ||= book.currency
   const { tags, entries, resolveTagIds } = projectLedger(
-    payloads<Tag>(agent.spaceId, 'tag').filter((tag) => tag.bookId === bookId),
-    payloads<LegacyCategory>(agent.spaceId, 'category').filter((row) => row.bookId === bookId),
-    bookEntries,
+    payloads<Tag>('tag'),
+    payloads<LegacyCategory>('category'),
+    rows,
   )
-  return { bookId, tags: alive(tags), entries: alive(entries), resolveTagIds }
+  const redirects: [string, string][] = []
+  for (const tag of tags) {
+    if (!tag.deletedAt || !tag.mergedIntoId) continue
+    const [target] = resolveTagIds([tag.id], bookId)
+    if (target) redirects.push([tag.id, target])
+  }
+  return {
+    bookId,
+    tags: alive(tags),
+    entries: alive(entries),
+    resolveTagIds,
+    redirects: Object.fromEntries(redirects),
+  }
+}
+
+export function ledger(agent: Agent) {
+  return snapshot(getBook(agent), payloads<LegacyEntry>('entry'))
 }
 
 type LedgerSnapshot = ReturnType<typeof ledger>
 
-// Creating a single entry or editing a subscription only needs tag metadata.
-function tagSnapshot(agent: Agent, bookId = getBook(agent)?.id ?? ''): LedgerSnapshot {
-  return ledger(agent, bookId, [])
+export function tagSnapshot(agent: Agent): LedgerSnapshot {
+  return snapshot(getBook(agent), [])
 }
 
-function subscriptions(agent: Agent, { bookId, resolveTagIds }: LedgerSnapshot): Subscription[] {
-  return alive(payloads<Subscription>(agent.spaceId, 'subscription'))
-    .filter((sub) => sub.bookId === bookId)
+export function subscriptions(_agent: Agent, { bookId, resolveTagIds }: LedgerSnapshot): Subscription[] {
+  return alive(payloads<Subscription>('subscription'))
     .map((sub) => ({ ...sub, tagIds: resolveTagIds(sub.tagIds ?? [], bookId) }))
 }
 
@@ -221,20 +194,7 @@ function sameCurrency(entry: Entry, book: Pick<Book, 'currency'>) {
 
 export function ledgerInfo(agent: Agent) {
   const book = getBook(agent)
-  if (!book)
-    return {
-      book: null,
-      currency: 'CNY',
-      openingBalanceCents: 0,
-      openingBalanceYuan: 0,
-      savingsCents: 0,
-      savingsYuan: 0,
-      excludedCurrencyCount: 0,
-      counts: { entries: 0, tags: 0, subscriptions: 0 },
-      serverTime: nowIso(),
-      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-    }
-  const snapshot = ledger(agent, book.id)
+  const snapshot = ledger(agent)
   const { tags, entries } = snapshot
   const local = entries.filter((entry) => sameCurrency(entry, book))
   const savings = savingsCents(book.openingBalanceCents ?? 0, local)
@@ -330,8 +290,8 @@ export function listSubscriptions(agent: Agent, includeDisabled = true): Subscri
 }
 
 export function stats(agent: Agent, mode: StatsMode, period: string, filter: LedgerFilter = {}) {
-  const book = getBook(agent) ?? { id: '', currency: 'CNY', openingBalanceCents: 0 }
-  const { entries, tags } = ledger(agent, book.id)
+  const book = getBook(agent)
+  const { entries, tags } = ledger(agent)
   validateFilter(filter, tags)
   const local = entries.filter((entry) => sameCurrency(entry, book))
   const result: PeriodStats = buildPeriodStats(
@@ -366,34 +326,17 @@ export function isValidPeriod(mode: Exclude<StatsMode, 'range'>, period: string)
 /* writes                                                             */
 /* ------------------------------------------------------------------ */
 
-function write<T extends Syncable>(agent: Agent, entity: EntityType, body: T, bookId: string): T {
+function write<T extends LedgerRecord>(entity: EntityType, body: T): T {
   const current = getEntityRow(body.id)
   const now = nowIso()
-  if (current && (current.space_id !== agent.spaceId || current.entity !== entity)) {
-    throw new Error('conflicting entity id')
-  }
-  const rev = Math.max(current?.rev ?? 0, body.rev) + 1
-  // Never move updatedAt backwards: a device clock ahead of the server must not
-  // make this write lose the last-write-wins comparison on every device.
   const latest = current?.updated_at ?? body.updatedAt
-  const updatedAt = latest > now ? latest : now
-  const payload = { ...body, rev, updatedAt } as T
-  const change: Change = {
-    id: randomUUID(),
-    bookId,
-    entity,
-    entityId: body.id,
-    rev,
-    payload,
-    deviceId: agent.deviceKey,
-    createdAt: now,
+  const payload = {
+    ...body,
+    rev: Math.max(current?.rev ?? 0, body.rev) + 1,
+    updatedAt: latest > now ? latest : now,
   }
-  withTxn(() => {
-    insertChange(agent.spaceId, change)
-    applyEntity(agent.spaceId, change)
-  })
-  const stored = getEntityRow(body.id)
-  return stored ? (JSON.parse(stored.payload) as T) : payload
+  putEntity(entity, payload)
+  return payload
 }
 
 type TagPatch = {
@@ -422,10 +365,10 @@ function namedTag(tags: Tag[], name: string): Tag | undefined {
 }
 
 export function createTag(agent: Agent, input: Omit<TagPatch, 'archived'> & { name: string }): TagView {
-  const book = ensureBook(agent)
+  const book = getBook(agent)
   const name = input.name.trim()
   if (!name) throw new Error('tag name is required')
-  const { tags, entries } = ledger(agent, book.id)
+  const { tags, entries } = ledger(agent)
   const existing = namedTag(tags, name)
   if (existing?.archived) throw new Error(`tag "${name}" is archived. Restore it with update_tag.`)
   if (existing) return tagView(existing, tagUsage(entries))
@@ -446,7 +389,7 @@ export function createTag(agent: Agent, input: Omit<TagPatch, 'archived'> & { na
     updatedAt: now,
     deletedAt: null,
   }
-  return tagView(write(agent, 'tag', tag, book.id), tagUsage(entries))
+  return tagView(write('tag', tag), tagUsage(entries))
 }
 
 export function updateTag(agent: Agent, id: string, patch: TagPatch): TagView {
@@ -471,11 +414,10 @@ export function updateTag(agent: Agent, id: string, patch: TagPatch): TagView {
         ? current.linkedTagIds
         : checkedLinks(tags, patch.linkedTagIds, current),
   }
-  return tagView(write(agent, 'tag', next, current.bookId), tagUsage(entries))
+  return tagView(write('tag', next), tagUsage(entries))
 }
 
-// Each affected row gets its own change in one transaction, including when
-// the source exists only as a projected legacy tag.
+// Apply the entire merge atomically, even for a projected legacy tag.
 function replaceTag(agent: Agent, sourceId: string, targetId?: string) {
   return withTxn(() => {
     const snapshot = ledger(agent)
@@ -493,12 +435,12 @@ function replaceTag(agent: Agent, sourceId: string, targetId?: string) {
     let subscriptionCount = 0
     for (const entry of entries) {
       if (!entry.tagIds.includes(sourceId)) continue
-      write(agent, 'entry', { ...entry, tagIds: replace(entry.tagIds) }, source.bookId)
+      write('entry', { ...entry, tagIds: replace(entry.tagIds) })
       entryCount++
     }
     for (const sub of subscriptions(agent, snapshot)) {
       if (!sub.tagIds.includes(sourceId)) continue
-      write(agent, 'subscription', { ...sub, tagIds: replace(sub.tagIds) }, source.bookId)
+      write('subscription', { ...sub, tagIds: replace(sub.tagIds) })
       subscriptionCount++
     }
     for (const tag of tags) {
@@ -507,9 +449,9 @@ function replaceTag(agent: Agent, sourceId: string, targetId?: string) {
       const inherited = tag.id === target?.id ? (source.linkedTagIds ?? []) : []
       if (!links.includes(sourceId) && !inherited.length) continue
       const linkedTagIds = replace([...links, ...inherited]).filter((id) => id !== tag.id && live.has(id))
-      write(agent, 'tag', { ...tag, linkedTagIds }, source.bookId)
+      write('tag', { ...tag, linkedTagIds })
     }
-    write(agent, 'tag', { ...source, deletedAt: nowIso(), mergedIntoId: targetId }, source.bookId)
+    write('tag', { ...source, deletedAt: nowIso(), mergedIntoId: targetId })
     return { deletedTagId: sourceId, targetId, entryCount, subscriptionCount }
   })
 }
@@ -547,6 +489,11 @@ function bookCurrency(book: Book, value?: string) {
   return book.currency
 }
 
+function editedCurrency(book: Book, current: string, value?: string) {
+  if (value == null || value === current) return current || book.currency
+  return bookCurrency(book, value)
+}
+
 function entryKind(type: EntryType, kind: Entry['entryKind']) {
   if (kind === 'reimbursement' && type !== 'income') throw new Error('reimbursement requires type income')
   return kind ?? 'regular'
@@ -573,10 +520,10 @@ function checkedEntry(entries: Entry[], next: Entry, input: EntryInput, current?
 }
 
 export function createEntry(agent: Agent, input: EntryInput): EntryView {
-  const book = ensureBook(agent)
+  const book = getBook(agent)
   const type = entryType(input.type)
   const amountCents = amountCentsFrom(input, 'amount')
-  const { tags, entries } = input.originalEntryId ? ledger(agent, book.id) : tagSnapshot(agent, book.id)
+  const { tags, entries } = input.originalEntryId ? ledger(agent) : tagSnapshot(agent)
   const tagIds = resolveTags(tags, input)
   const now = nowIso()
   const entry: Entry = {
@@ -587,7 +534,10 @@ export function createEntry(agent: Agent, input: EntryInput): EntryView {
     originalEntryId: input.originalEntryId,
     returnKind: input.returnKind,
     amountCents,
-    currency: bookCurrency(book, input.currency),
+    currency:
+      agent.deviceKey === 'web' && input.originalEntryId && !input.currency
+        ? entries.find((row) => row.id === input.originalEntryId)?.currency || book.currency
+        : bookCurrency(book, input.currency),
     accountId: '',
     toAccountId: null,
     tagIds,
@@ -599,13 +549,13 @@ export function createEntry(agent: Agent, input: EntryInput): EntryView {
     updatedAt: now,
     deletedAt: null,
   }
-  const saved = write(agent, 'entry', checkedEntry(entries, entry, input), book.id)
+  const saved = write('entry', checkedEntry(entries, entry, input))
   return entryPresenter([...entries, saved], tags)(saved)
 }
 
 export function updateEntry(agent: Agent, id: string, patch: EntryInput): EntryView {
-  const book = ensureBook(agent)
-  const { tags, entries } = ledger(agent, book.id)
+  const book = getBook(agent)
+  const { tags, entries } = ledger(agent)
   const current = entries.find((entry) => entry.id === id)
   if (!current) throw new Error(`entry not found: ${id}`)
   const type = patch.type === undefined ? current.type : entryType(patch.type)
@@ -623,36 +573,35 @@ export function updateEntry(agent: Agent, id: string, patch: EntryInput): EntryV
       patch.amountCents === undefined && patch.amountYuan === undefined
         ? current.amountCents
         : amountCentsFrom(patch, 'amount'),
-    currency: bookCurrency(book, patch.currency ?? current.currency),
+    currency: editedCurrency(book, current.currency, patch.currency),
     tagIds,
     note: patch.note === undefined ? current.note : patch.note.trim(),
     remark: patch.remark === undefined ? (current.remark ?? '') : patch.remark.trim(),
     occurredAt: patch.occurredAt === undefined ? current.occurredAt : isoFrom(patch.occurredAt),
   }
-  write(agent, 'entry', checkedEntry(entries, next, patch, current), book.id)
+  write('entry', checkedEntry(entries, next, patch, current))
   return getEntry(agent, id)
 }
 
 export function deleteEntry(agent: Agent, id: string): { deletedEntryId: string } {
-  const book = ensureBook(agent)
-  const { entries } = ledger(agent, book.id)
+  const { entries } = ledger(agent)
   const current = entries.find((entry) => entry.id === id)
   if (!current) throw new Error(`entry not found: ${id}`)
   const next = { ...current, deletedAt: nowIso() }
   validateEntryChange(entries, next)
-  const deleted = write(agent, 'entry', next, book.id)
+  const deleted = write('entry', next)
   return { deletedEntryId: deleted.id }
 }
 
 export function setSavings(agent: Agent, cents: number): Book & { openingBalanceYuan: number } {
-  const book = ensureBook(agent)
-  const { entries } = ledger(agent, book.id)
+  const book = getBook(agent)
+  const { entries } = ledger(agent)
   const net = savingsCents(
     0,
     entries.filter((entry) => sameCurrency(entry, book)),
   )
   const next: Book = { ...book, openingBalanceCents: cents - net }
-  const saved = write(agent, 'book', next, book.id)
+  const saved = write('book', next)
   return { ...saved, openingBalanceYuan: saved.openingBalanceCents / 100 }
 }
 
@@ -680,12 +629,12 @@ export type SubscriptionInput = {
 }
 
 export function createSubscription(agent: Agent, input: SubscriptionInput): SubscriptionView {
-  const book = ensureBook(agent)
+  const book = getBook(agent)
   const type = input.type === 'income' ? 'income' : 'expense'
   if (!input.times || input.times.length === 0) {
     throw new Error('at least one time is required')
   }
-  const { tags } = tagSnapshot(agent, book.id)
+  const { tags } = tagSnapshot(agent)
   const recurrence = clampTimes(input.times)
   const now = nowIso()
   const subscription: Subscription = {
@@ -704,12 +653,12 @@ export function createSubscription(agent: Agent, input: SubscriptionInput): Subs
     updatedAt: now,
     deletedAt: null,
   }
-  return subscriptionView(write(agent, 'subscription', subscription, book.id), tags)
+  return subscriptionView(write('subscription', subscription), tags)
 }
 
 export function updateSubscription(agent: Agent, id: string, patch: SubscriptionInput): SubscriptionView {
-  const book = ensureBook(agent)
-  const snapshot = tagSnapshot(agent, book.id)
+  const book = getBook(agent)
+  const snapshot = tagSnapshot(agent)
   const { tags } = snapshot
   const current = getSubscription(agent, id, snapshot)
   const type = patch.type ?? current.type
@@ -723,7 +672,7 @@ export function updateSubscription(agent: Agent, id: string, patch: Subscription
       patch.amountCents === undefined && patch.amountYuan === undefined
         ? current.amountCents
         : amountCentsFrom(patch, 'amount'),
-    currency: bookCurrency(book, patch.currency ?? current.currency),
+    currency: editedCurrency(book, current.currency, patch.currency),
     tagIds:
       patch.tagIds !== undefined || patch.tagNames !== undefined
         ? resolveTags(tags, patch, current.tagIds)
@@ -733,12 +682,12 @@ export function updateSubscription(agent: Agent, id: string, patch: Subscription
     enabled,
     startsAt: enabled && !current.enabled ? nowIso() : current.startsAt,
   }
-  return subscriptionView(write(agent, 'subscription', next, book.id), tags)
+  return subscriptionView(write('subscription', next), tags)
 }
 
 export function deleteSubscription(agent: Agent, id: string): { deletedSubscriptionId: string } {
   const current = getSubscription(agent, id, tagSnapshot(agent))
-  const deleted = write(agent, 'subscription', { ...current, deletedAt: nowIso() }, current.bookId)
+  const deleted = write('subscription', { ...current, deletedAt: nowIso() })
   return { deletedSubscriptionId: deleted.id }
 }
 

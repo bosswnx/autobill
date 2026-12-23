@@ -1,6 +1,5 @@
-import { RETURN_KINDS, type AssistantRequest, type ReviewDescription, type Tag } from '@autobill/shared'
+import { RETURN_KINDS, timesOf, type AssistantRequest, type ReviewDescription, type Tag } from '@autobill/shared'
 import { z } from 'zod'
-import { timesOf } from './schedule.ts'
 import {
   createSubscription,
   deleteEntry,

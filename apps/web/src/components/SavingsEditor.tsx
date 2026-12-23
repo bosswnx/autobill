@@ -1,15 +1,13 @@
 import { useState } from 'react'
-import { setSavings } from '../db/mutations'
+import { setSavings } from '../mutations'
 import { useI18n } from '../i18n'
 import { centsToYuanInput, yuanToCents } from '../lib/money'
 
 export function SavingsSection({
-  bookId,
   savings,
   currency = 'CNY',
   excludedCurrencyCount = 0,
 }: {
-  bookId: string
   savings: number
   currency?: string
   excludedCurrencyCount?: number
@@ -31,7 +29,7 @@ export function SavingsSection({
     setSaving(true)
     setError('')
     try {
-      await setSavings(bookId, cents)
+      await setSavings(cents)
       setValue(null)
       setSaved(true)
     } catch {

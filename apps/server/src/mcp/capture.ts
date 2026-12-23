@@ -156,9 +156,7 @@ function suggestTags(agent: Agent, input: TagInput) {
   if (input.entryKind === 'reimbursement' && input.type !== 'income') {
     throw new Error('reimbursement requires type income')
   }
-  // list_tags may initialize a first book. A preview must not create one.
-  const book = getBook(agent)
-  const tags: Tag[] = book ? listTags(agent, '', true) : []
+  const tags: Tag[] = listTags(agent, '', true)
   const byId = new Map(tags.map((tag) => [tag.id, tag]))
   const byName = new Map<string, Tag[]>()
   for (const tag of tags) {
@@ -200,7 +198,7 @@ function suggestTags(agent: Agent, input: TagInput) {
         (name) =>
           newNames.has(name.toLowerCase()) || byName.get(name.toLowerCase())?.some((tag) => ids.has(tag.id)),
       )
-    for (const id of book ? historyTags(agent, input) : []) {
+    for (const id of historyTags(agent, input)) {
       if (suggestions.length >= 2) break
       const tag = byId.get(id)
       if (!tag || tag.archived || ids.has(id)) continue
@@ -257,7 +255,7 @@ function recordTransaction(agent: Agent, input: TransactionInput | z.infer<typeo
   // within the same second as the original message.
   const occurredAt = input.occurredAt ? isoFrom(input.occurredAt) : undefined
   return withTxn(() => {
-    const currency = getBook(agent)?.currency ?? 'CNY'
+    const currency = getBook(agent).currency
     if (input.currency && input.currency.toUpperCase() !== currency.toUpperCase()) {
       throw new Error('currency does not match the book. Ask for the amount in ' + currency)
     }
@@ -293,10 +291,10 @@ function recordTransaction(agent: Agent, input: TransactionInput | z.infer<typeo
             applyLinkedTags: input.applyLinkedTags ?? true,
           },
     )
-    const key = [agent.spaceId, agent.deviceKey, requestId]
+    const key = [agent.deviceKey, requestId]
     const receipt = getDb()
       .prepare(
-        'SELECT request_id, payload, entry_id FROM mcp_receipts WHERE space_id = ? AND device_id = ? AND request_id = ?',
+        'SELECT request_id, payload, entry_id FROM assistant_receipts WHERE device_id = ? AND request_id = ?',
       )
       .get(...key) as ReceiptRow | undefined
     if (receipt) {
@@ -349,7 +347,7 @@ function recordTransaction(agent: Agent, input: TransactionInput | z.infer<typeo
     const payload: Receipt = { original, issuer: agent.credentialKey, updatedAt: entry.updatedAt }
     getDb()
       .prepare(
-        'INSERT INTO mcp_receipts (space_id, device_id, request_id, payload, entry_id) VALUES (?, ?, ?, ?, ?)',
+        'INSERT INTO assistant_receipts (device_id, request_id, payload, entry_id) VALUES (?, ?, ?, ?)',
       )
       .run(...key, JSON.stringify(payload), entry.id)
     return { entry, requestId, replayed: false, createdTagNames, dateOnly }
@@ -373,10 +371,10 @@ function correctRecentEntry(agent: Agent, input: CorrectionInput) {
   return withTxn(() => {
     // Receipt insertion order is the order of captures, even for backdated
     // entries. Do not skip a deleted or edited latest receipt to reach an older one.
-    const key = [agent.spaceId, agent.deviceKey]
+    const key = [agent.deviceKey]
     const row = getDb()
       .prepare(
-        'SELECT request_id, payload, entry_id FROM mcp_receipts WHERE space_id = ? AND device_id = ? ORDER BY rowid DESC LIMIT 1',
+        'SELECT request_id, payload, entry_id FROM assistant_receipts WHERE device_id = ? ORDER BY rowid DESC LIMIT 1',
       )
       .get(...key) as ReceiptRow | undefined
     if (!row || row.request_id !== requestId) throw new Error(requireApproval)
@@ -401,7 +399,7 @@ function correctRecentEntry(agent: Agent, input: CorrectionInput) {
     const entry = updateEntry(agent, current.id, patch)
     const payload: Receipt = { ...saved, correction, updatedAt: entry.updatedAt }
     getDb()
-      .prepare('UPDATE mcp_receipts SET payload = ? WHERE space_id = ? AND device_id = ? AND request_id = ?')
+      .prepare('UPDATE assistant_receipts SET payload = ? WHERE device_id = ? AND request_id = ?')
       .run(JSON.stringify(payload), ...key, requestId)
     return { entry, requestId, replayed: false }
   })

@@ -7,7 +7,7 @@ import { CompactPicker } from '../components/DateTimePickers'
 import { Overlay } from '../components/Overlay'
 import { EntryTags } from '../components/EntryTags'
 import { EditorActions } from '../components/EditorActions'
-import { createEntry, deleteEntry, updateEntry } from '../db/mutations'
+import { createEntry, deleteEntry, updateEntry } from '../mutations'
 import { useI18n } from '../i18n'
 import { amountFromYuan, amountYuan, EMPTY_AMOUNT, type AmountExpr } from '../lib/amountKeypad'
 import { entryTitle } from '../lib/entryTitle'
@@ -86,7 +86,7 @@ export function EntrySheet({ book, tags, usage, entry, entries, hasReturns, onCl
       occurredAt: timestamp,
     }
     if (entry) await updateEntry(entry.id, draft)
-    else await createEntry({ bookId: book.id, ...draft })
+    else await createEntry(draft)
     return true
   }
 
@@ -201,7 +201,6 @@ export function EntrySheet({ book, tags, usage, entry, entries, hasReturns, onCl
                   />
                 </Field>
                 <EntryTags
-                  bookId={book.id}
                   tags={tags}
                   usage={usage}
                   note={note}

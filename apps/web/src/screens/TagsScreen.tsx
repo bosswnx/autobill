@@ -7,12 +7,11 @@ import { Overlay } from '../components/Overlay'
 import { TagChip } from '../components/TagChip'
 import { resolveTagIcon } from '../lib/tagIcon'
 import { TagIcon } from '../components/TagIcon'
-import { createTag, deleteTag, mergeTags, updateTag } from '../db/mutations'
+import { createTag, deleteTag, mergeTags, updateTag } from '../mutations'
 import { useI18n } from '../i18n'
 import { displayTags } from '../lib/tagSuggestions'
 
 type Props = {
-  bookId: string
   tags: Tag[]
   usage: Record<string, number>
   onFilterTag: (id: string) => void
@@ -118,7 +117,6 @@ export function TagsScreen(props: Props) {
 }
 
 function TagEditor({
-  bookId,
   tags,
   usage,
   tag,
@@ -184,7 +182,7 @@ function TagEditor({
     return run(close, () =>
       tag
         ? updateTag(tag.id, { name: name.trim(), color, icon, linkedTagIds: linked })
-        : createTag(bookId, name.trim(), color, icon, linked),
+        : createTag(name.trim(), color, icon, linked),
     )
   }
 

@@ -2,9 +2,9 @@
 
 [中文](README.zh.md)
 
-AutoBill is a personal ledger for desktop and mobile browsers. It supports Chinese and English. Each space has one book. The browser writes changes to IndexedDB first and can sync with a self-hosted service that serves the Web app, sync API and MCP tools.
+AutoBill is a self-hosted personal ledger in Chinese and English. **One service, one ledger, one password.** Your desktop browser, phone and AI assistants read and write the same SQLite database. Recording entries requires a connection to the server. The Web app holds the current ledger in memory and saves preferences such as theme, language and smart views in your browser.
 
-**Sync and back up existing books before upgrading.** This release supports the Web client only. Older clients cannot reliably edit shared tags. Finish syncing those clients before upgrading, then switch to a browser. See [Upgrade and backup](#upgrade-and-backup).
+**Already running AutoBill? Read [Upgrade and backup](#upgrade-and-backup) before starting the new version.** The upgrade imports the server database. Entries saved only in an old browser need to reach the old server first.
 
 ## Using tags
 
@@ -24,8 +24,6 @@ You can also find a purchase in **Add entry → Income** by merchant, tag, remar
 
 Legacy unlinked repayments still count on receipt. Open one in Ledger, choose **Link to a purchase**, then select the original expense and the kind of return. This updates the existing entry. Searching the purchase's note or remark also finds its linked returns.
 
-When concurrent offline returns would exceed the purchase amount, sync rejects the batch. Reports use the confirmed amounts for this purchase while you review the local entry. If another device recorded a return while you deleted the original offline, you can restore the original from the server.
-
 ### Comparing months
 
 Suppose you pay ¥500 for dinner on March 31 and a friend sends you ¥200 on April 2. Expense details show a final cost of ¥300. Switch between the two views in **Stats**.
@@ -39,11 +37,11 @@ Suppose you pay ¥500 for dinner on March 31 and a friend sends you ¥200 on Apr
 
 ### Common tasks
 
-- **New entry** lets you search, create and select tags. The browser suggests tags from similar notes in your local history. Select a suggestion to apply it.
+- **Add entry** lets you search, create and select tags. The browser suggests tags from similar entries in your ledger. Select a suggestion to apply it.
 - **Ledger and Stats** share the search text and tag filters. Match all or any, exclude tags or show untagged entries. Select a tag in Stats to narrow the results. Save frequently used conditions as a smart view and reuse it across months and years. Smart views stay in the current browser.
 - **Manage → Tags** lets you rename, style, archive, restore, merge and delete tags. You can link Coffee to Food so selecting Coffee adds Food. Remove an unwanted suggestion before saving. Changing links leaves previous entries unchanged.
-- **Manage → Subscriptions** supports weekly, monthly and yearly income and expenses. The Web app posts due entries when it opens, regains visibility, finishes syncing and periodically while running. With all browsers closed, posting waits until the Web app runs again.
-- **Settings** controls language, theme, savings and sync. Current savings equal the opening balance plus ordinary income and returned funds minus expenses. Editing savings adjusts the opening balance. Filters affect matching totals while savings and the asset chart always cover the entire book.
+- **Manage → Subscriptions** supports weekly, monthly and yearly income and expenses. The Web app checks for due entries when you open the ledger, return to it and every 30 seconds while it is visible. The server posts them using its time zone. With all browsers closed, posting waits until you next open the ledger.
+- **Settings** lets you change language, appearance and savings, manage AI assistants and sign out. Current savings equal the opening balance plus ordinary income and returned funds minus expenses. Editing savings adjusts the opening balance. Filters affect matching totals while savings and the asset chart always cover the entire book.
 
 ### Managing tags
 
@@ -53,26 +51,28 @@ Suppose you pay ¥500 for dinner on March 31 and a friend sends you ¥200 on Apr
 | Merge | Moves entries, subscriptions and links to the destination and removes duplicate references. Retires the source tag. The UI has no undo for this operation |
 | Delete | Removes the tag from transactions, subscriptions and links. Keeps the transactions and schedules |
 
-Name checks ignore case. Same-name tags from legacy data or separate browsers keep their distinct IDs until explicitly merged. Review their entries under **Manage → Tags** before choosing which tag to keep.
+Name checks ignore case. Same-name tags imported from a previous version keep their distinct IDs until explicitly merged. Review their entries under **Manage → Tags** before choosing which tag to keep.
 
-## Local development
+## Run locally
 
-Use Node.js 22.12 or later in the 22.x series and npm. Run commands from the repository root.
+Use Node.js 22.12 or later in the 22.x series and npm. In the repository root, install dependencies and create the configuration file.
 
 ```bash
 npm ci
-npm run dev
+cp -n apps/server/.env.example .env
 ```
 
-Open the [local development site](http://127.0.0.1:5173/). A fresh local installation without a book or sync session starts with sample data. Use Settings to connect to an HTTPS sync service. The development site and the hosted site use separate browser storage because their origins differ.
-
-To try login, sync and MCP with the Web app on one port, run the following command.
+Set `AUTOBILL_PASSWORD` in the root `.env` file or through the process environment. Use a password manager to generate a long, unique password. The server refuses to start with a missing or blank password. Keep it out of version control.
 
 ```bash
-HOST=127.0.0.1 npm run serve
+npm run serve
 ```
 
-Open the [local hosted site](http://127.0.0.1:8787/). A new browser asks for the server key and user token. With no keys configured, the server generates secrets under `apps/server/data/secrets.json` by default and prints the server key on startup. Keep it private.
+Open [AutoBill](http://127.0.0.1:8787/) and enter the password. A new database starts with an empty ledger named 日常. An HttpOnly session cookie keeps the browser signed in for up to 12 hours. Select **Settings → Sign out** to end the current session. Restart the service to apply a password change. Every restart ends all Web sessions. Assistant tokens are managed separately.
+
+### Development and checks
+
+Run `npm run server` and `npm run dev` in separate terminals. Open the [Vite development site](http://127.0.0.1:5173/). Vite proxies `/v1`, `/mcp` and `/healthz` to `http://127.0.0.1:8787`. The development site also writes directly to the server ledger. For testing, use a separate `AUTOBILL_DATA` directory and a test password.
 
 | Command | Purpose |
 | --- | --- |
@@ -84,55 +84,56 @@ Open the [local hosted site](http://127.0.0.1:8787/). A new browser asks for the
 | `npm test` | Run shared, Web and server tests |
 | `npm run check` | Type-check the server, build the Web app and lint the Web code |
 
-## Hosting and sync
+## Hosting
 
 ### Docker Compose
 
-For a new deployment, create the environment file from the sample. Keep the existing configuration when upgrading.
-
-```bash
-cp -n apps/server/.env.example .env
-```
-
-Set `AUTOBILL_TARGET_KEY` and `AUTOBILL_PEPPER` to separate random secrets in `.env`, then start the service.
+For a new deployment, run `cp -n apps/server/.env.example .env` and set `AUTOBILL_PASSWORD` in the root `.env` file. Then start the service.
 
 ```bash
 docker compose up -d --build
 curl -fsS http://127.0.0.1:8787/healthz
 ```
 
-The image includes the Web build. Compose publishes the service on `127.0.0.1:8787` and persists data under `./data` on the host. For public access, put Caddy or nginx in front of the service. Proxy the site, `/healthz`, `/v1/*` and `/mcp` on the same HTTPS origin. Preserve the `Authorization` header. TLS protects data in transit. The server can read the ledger.
+The image includes the Web build. Compose publishes the service on `127.0.0.1:8787` and mounts the host's `./data` directory at `/data` in the container. For public access, use Caddy or nginx to proxy the site, `/healthz`, `/v1/*` and `/mcp` on the same HTTPS origin. Preserve cookies and the `Authorization` header. Set `X-Forwarded-Proto: https` so the service marks its session cookie Secure. The SQLite database contains plain-text ledger data. Restrict access to the data directory and backups.
 
 ### Environment variables
 
-Pass variables through the process environment when running Node.js directly. Compose reads `.env` in the repository root. See [apps/server/.env.example](apps/server/.env.example).
+The server and Compose both read `.env` in the repository root. See the [sample file](apps/server/.env.example). When running Node.js directly, variables in the process environment take precedence.
 
 | Variable | Meaning |
 | --- | --- |
-| `AUTOBILL_TARGET_KEY` | Server access key shared by authorized users |
-| `AUTOBILL_PEPPER` | Server-only secret used to derive space identifiers. Preserve it during migrations and restores |
-| `AUTOBILL_DATA` | SQLite and generated secrets directory. Defaults to `apps/server/data` with Node and `/data` in the container |
-| `AUTOBILL_WEB` | Optional build directory. The server looks for `apps/web/dist` by default |
-| `HOST` and `PORT` | The server listens on `0.0.0.0:8787` by default |
-| `TZ` | Time zone for MCP statistics and timestamps without offsets. Compose defaults to `Asia/Shanghai`. Direct Node.js runs use the process time zone |
-
-On one server, the same user token opens the same space. Choose a unique, random token of 8–256 characters and save it in a password manager. A typo can open a new empty space. After connecting, the browser authenticates sync requests with a device token.
-
-When both sides have a book, choose whether to keep both or replace one with the other. **Replacing the cloud book with the local book first clears the space's server log.** Disconnecting keeps the browser's local ledger. Erasing local data loses unsynced changes and local smart views, leaving the cloud copy intact.
+| `AUTOBILL_PASSWORD` | Required password for the Web app |
+| `AUTOBILL_IMPORT_BOOK_ID` | Legacy book ID for the first import. Required if multiple active books exist |
+| `AUTOBILL_DATA` | SQLite directory. Defaults to `apps/server/data` with Node. Compose uses `/data` in the container |
+| `AUTOBILL_WEB` | Optional Web build directory. Defaults to `apps/web/dist` |
+| `HOST` and `PORT` | Default to `127.0.0.1:8787` with Node. Compose sets `0.0.0.0:8787` inside the container |
+| `TZ` | Time zone for subscriptions, MCP statistics and timestamps without offsets. Compose defaults to `Asia/Shanghai`. A direct Node.js run uses the process time zone if unset |
 
 ### Upgrade and backup
 
-1. Finish syncing each old client and verify that important transactions reached the server. Keep the original browser profile and site data. A server backup cannot recover changes that were never uploaded.
-2. Back up the entire data directory and the secret configuration. Stop writes before copying the directory, including any SQLite WAL files. For a live backup, use SQLite's online backup facility and separately save `.env` or `secrets.json`. Verify that the backup restores in a separate directory.
-3. Upgrade the Web app and server together. **All legacy device tokens without an explicit scope become invalid.** The browser keeps its local ledger. Sign in or reconnect with the original server key and user token. If prompted, keep both copies when there are unsynced local changes. Verify savings, the entry count and a few old transactions.
-4. Replace any legacy, unscoped credentials with dedicated assistant tokens in Settings. Clients already using dedicated tokens only need to refresh the MCP tool list. Browser and assistant tokens have separate permissions.
-5. The app reads legacy categories as independent tags. An entry under Food → Coffee keeps its previous tags and gets both Food and Coffee. The old income and expense restrictions no longer apply. This read-time projection preserves historical rows and the change log. There is no database reset or full re-upload step.
+1. **Verify entries on the old server before upgrading.** Finish syncing every old browser. Keep the original browser profiles and site data, especially if any changes still need to be uploaded. With an existing assistant, use `ledger_info` to check the intended `book.id` and `counts.entries`. Verify key transactions with `get_entry`.
+2. Stop the old service and pause assistant writes. Back up the complete data directory, including any SQLite WAL files. Save the original `.env` and any `secrets.json` separately. Use SQLite's online backup facility if the server must remain live. Verify that the backup restores in a separate directory.
+3. Keep the same database path and set `AUTOBILL_PASSWORD`. A single active book imports automatically. **For multiple active books, set `AUTOBILL_IMPORT_BOOK_ID` to the intended book's ID before the first start.** A missing selection in this case or an invalid ID stops startup. The service keeps the legacy tables and imports just the selected book. You can remove this variable after import. Changing it later cannot switch books.
+4. Upgrade the Web app and server together and sign in with the password. Verify entries, savings, tags and subscriptions. Legacy categories appear as tags. An old Food → Coffee entry retains its tags and also gets Food and Coffee.
+5. Review access in **Settings → AI assistant**. Dedicated assistant tokens from the selected book's old space remain valid. Legacy browser and unscoped tokens no longer work. Pending requests from before migration are stale. Ask the assistant to resubmit any still needed.
+
+If you have no assistant, run this read-only SQLite query on the legacy backup to distinguish active books with identical names by ID and entry count.
+
+```sql
+SELECT b.id, json_extract(b.payload, '$.name') AS name, COUNT(e.id) AS entries
+FROM entities b
+LEFT JOIN entities e ON e.space_id = b.space_id AND e.book_id = b.id
+  AND e.entity = 'entry' AND COALESCE(e.deleted_at, '') = ''
+WHERE b.entity = 'book' AND COALESCE(b.deleted_at, '') = ''
+GROUP BY b.id;
+```
 
 ## Connect an AI assistant
 
 ### Authorize a client in the Web app
 
-1. Sign in to the hosted site or connect sync in Settings. Open **Settings → AI assistant → Add assistant**.
+1. Sign in with your password and open **Settings → AI assistant → Add assistant**.
 2. Enter a recognizable name and select **Generate token**. Copy the **MCP endpoint** and **Assistant token**. The token is only available in this dialog. Save it in the client's secret settings before closing.
 3. Choose Streamable HTTP in the client and use the full copied endpoint with `Authorization: Bearer <assistant token>`. A sample configuration follows.
 
@@ -148,7 +149,7 @@ When both sides have a book, choose whether to keep both or replace one with the
 }
 ```
 
-**Assistants can read the whole ledger and savings, and record new transactions directly.** Authorize each trusted assistant separately. Keep the server key, user token, browser token and `AUTOBILL_PEPPER` private. If a token is lost or access is no longer needed, select **Revoke** in the same panel. Revocation immediately disables the token and removes its requests and review history. Existing entries and tags stay in the ledger.
+**Assistants can read the whole ledger and savings, and record new transactions directly.** Authorize each trusted assistant separately. Keep the Web password and session cookie private. If a token is lost or access is no longer needed, select **Revoke** in the same panel. Revocation immediately disables the token and removes its requests and review history. Existing entries and tags stay in the ledger.
 
 ### Permissions and review
 
@@ -164,7 +165,7 @@ When both sides have a book, choose whether to keep both or replace one with the
 
 Review pending requests under **Settings → AI assistant**. Verify each before/after description and the number of affected entries, subscriptions and tags. **Approve and apply** commits the entire batch together. Rejected and expired requests leave the ledger unchanged. Each request supports up to 20 actions and expires in 24 hours. A change to the book invalidates pending previews. Refresh the data and submit a new request. The same request cannot be applied twice.
 
-`propose_changes` accepts a `reason` and a `changes` array. The following are `action` values inside that array. Every action requires approval. Use explicit IDs, integer cents and exact `tagIds` lists. An assistant cannot directly set savings, clear a book, sync a device or approve a request.
+`propose_changes` accepts a `reason` and a `changes` array. The following are `action` values inside that array. Every action requires approval. Use explicit IDs, integer cents and exact `tagIds` lists. An assistant cannot directly set savings, clear the ledger or approve a request.
 
 - `merge_tag`, `update_tag` and `delete_tag` cover merges, renames, archiving, link changes and deletion.
 - `update_entry` and `delete_entry` edit or remove specific entries, including returns. To link a legacy repayment, supply `originalEntryId` and `returnKind`. Edit tags on the original purchase.
@@ -231,19 +232,9 @@ Reports support monthly, yearly and custom ranges. These `ledger_stats` argument
 
 `incomeCents` reports ordinary income. Top-level `reimbursementCents` includes all returned funds. `returnBreakdown` separates `refundCents`, `aaCents`, `reimbursementCents` (expense reimbursements only) and `unlinkedCents`. `netExpenseCents` is expenses minus returns, and `netCents` is ordinary income minus net spending. Set `includeSeries: false` for ranges over 3,660 days. `excludedCurrencyCount` counts foreign-currency entries across the book excluded from totals.
 
-### Optional command-line setup
+### Optional stdio bridge
 
-For stdio clients, start `npm run --silent mcp` from the repository root. Give the bridge only `AUTOBILL_MCP_URL` (server base URL without `/mcp`) and `AUTOBILL_MCP_TOKEN` (dedicated assistant token). It connects to a running server. Owner credentials cannot substitute for an assistant token.
-
-The owner can also issue a token from a trusted terminal. Set `AUTOBILL_TARGET_KEY` and `AUTOBILL_USER_TOKEN` privately in the terminal environment before running the following command. Keep those values out of the assistant client.
-
-```bash
-export AUTOBILL_MCP_URL=https://ledger.example.com
-export AUTOBILL_MCP_DEVICE_NAME=ledger-assistant
-npm run --silent mcp:token
-```
-
-This command prints an assistant token. Reissuing through the CLI with the same device name invalidates its old token and removes its review history. Use a distinct name per assistant.
+For stdio clients, start `npm run --silent mcp` from the repository root. Set `AUTOBILL_MCP_URL` (server base URL without `/mcp`) and `AUTOBILL_MCP_TOKEN` (dedicated assistant token) in the client's process environment. The bridge connects to a running server. The token CLI has been removed. Issue assistant tokens in the Web app.
 
 ### Suggested assistant instructions
 
@@ -251,21 +242,19 @@ This command prints an assistant token. Reissuing through the CLI with the same 
 
 ## Code and storage
 
-- [apps/web](apps/web) uses React, Vite, TypeScript, Tailwind CSS, Lucide and Dexie. `src/db` handles local writes and legacy reads. `src/sync` handles connections and reconciliation.
-- [apps/server](apps/server) uses Hono and SQLite. `src/db.ts` stores the append-only log and entity snapshots. `src/mcp` implements tools and the stdio bridge.
-- [packages/shared](packages/shared) provides types, filtering, link expansion, legacy projection and conflict resolution. Both workspaces consume the TypeScript source directly.
+- [apps/web](apps/web) uses React, Vite, TypeScript, Tailwind CSS and Lucide. `src/api.ts` handles sign-in, reads and writes. The app checks the ledger version and pending count every five seconds while visible and when you return to the page. It reloads the ledger when an assistant or another browser changes it.
+- [apps/server](apps/server) uses Hono and SQLite. `src/db.ts` initializes the single ledger and imports legacy data. `src/ledger.ts` handles Web operations. `src/mcp` implements tools and the stdio bridge.
+- [packages/shared](packages/shared) provides types, tag filters, legacy projection, return validation and subscription scheduling.
 
-Each local mutation stores the entity and its change in a single transaction. The server acknowledges changes with `seq`. Conflicts for the same entity compare `updatedAt` and then `rev`. The browser uses its local time zone for dates. MCP uses the server time zone and accepts ISO 8601 or server-local `YYYY-MM-DD HH:mm` timestamps.
+The browser uses its local time zone for dates. MCP and subscriptions use the server time zone. MCP accepts ISO 8601 timestamps with offsets or server-local `YYYY-MM-DD HH:mm` values.
 
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /healthz` | Check service and Web availability |
-| `POST /v1/connect` | Exchange the server key, user token and device information for a device token |
-| `POST /v1/sync` | Use the device token to push pending changes and pull changes after the cursor |
-| `POST /v1/replace` | Reset the space when the user chooses to replace the cloud copy |
+| `POST /v1/login`, `POST /v1/logout` | Start a Web session with the password or end the current session |
+| `GET /v1/ledger`, `POST /v1/ledger` | Read the ledger or apply an operation and return the updated ledger |
 | `GET /v1/assistant/devices`, `POST /v1/assistant/devices` | List or add assistants in the Web app |
 | `POST /v1/assistant/devices/:id/revoke` | Revoke a specific assistant |
-| `GET /v1/assistant/pending`, `GET /v1/assistant/requests` | Get the pending count and review inbox in the Web app |
+| `GET /v1/assistant/pending`, `GET /v1/assistant/requests` | Get the ledger version and pending count, or list review requests |
 | `POST /v1/assistant/requests/:id/decision` | Approve or reject the entire request in the Web app |
-| `POST /v1/mcp/token` | Issue an assistant token through the owner CLI |
 | `POST /mcp` | Call MCP tools using an assistant Bearer token |

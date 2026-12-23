@@ -1,5 +1,6 @@
 import { inheritReturnTags, type ReturnKind } from './returns.ts'
 export * from './returns.ts'
+export * from './subscriptionSchedule.ts'
 
 export type EntryType = 'expense' | 'income' | 'transfer'
 
@@ -21,7 +22,7 @@ export type SubscriptionTime = {
   minute: number
 }
 
-export type Syncable = {
+export type LedgerRecord = {
   id: string
   rev: number
   createdAt: string
@@ -29,21 +30,21 @@ export type Syncable = {
   deletedAt: string | null
 }
 
-export type Book = Syncable & {
+export type Book = LedgerRecord & {
   name: string
   currency: string
   openingBalanceCents: number
 }
 
-export type Account = Syncable & {
+export type Account = LedgerRecord & {
   bookId: string
   name: string
   kind: AccountKind
 }
 
-export type Tag = Syncable & {
+export type Tag = LedgerRecord & {
   bookId: string
-  /** A merged tombstone redirects offline edits to the surviving tag. */
+  /** A merged tombstone redirects historical references to the surviving tag. */
   mergedIntoId?: string
   archived?: boolean
   linkedTagIds?: string[]
@@ -52,8 +53,8 @@ export type Tag = Syncable & {
   icon?: string | null
 }
 
-/** Only for reading previous versions of the sync log and IndexedDB. */
-export type LegacyCategory = Syncable & {
+/** Only for projecting imported category-based ledgers. */
+export type LegacyCategory = LedgerRecord & {
   bookId: string
   kind: MoneyKind
   name: string
@@ -62,7 +63,7 @@ export type LegacyCategory = Syncable & {
   icon?: string | null
 }
 
-export type Entry = Syncable & {
+export type Entry = LedgerRecord & {
   bookId: string
   type: EntryType
   entryKind?: 'regular' | 'reimbursement'
@@ -105,7 +106,7 @@ export type AssistantDevice = { id: string; name: string; createdAt: string }
 
 export type LegacyEntry = Entry & { categoryId?: string | null }
 
-export type Subscription = Syncable & {
+export type Subscription = LedgerRecord & {
   bookId: string
   type: Exclude<EntryType, 'transfer'>
   amountCents: number
@@ -123,66 +124,13 @@ export type Subscription = Syncable & {
   startsAt: string
 }
 
-export type Change = {
-  id: string
-  bookId: string
-  entity: EntityType
-  entityId: string
-  rev: number
-  payload: unknown
-  deviceId: string
-  createdAt: string
-  seq?: number | null
-}
-
-export type SyncCursor = string
-
-export type SyncRequest = {
-  cursor: SyncCursor | null
-  deviceId: string
-  changes: Change[]
-}
-
-export type SyncResponse = {
-  cursor: SyncCursor
-  changes: Change[]
-  acked: { id: string; seq: number }[]
-}
-
-export type ConnectRequest = {
-  targetKey: string
-  userToken: string
-  deviceId: string
-  deviceName: string
-}
-
-export type ConnectResponse = {
-  deviceToken: string
-  spaceId: string
-  isNewSpace: boolean
-  hasCloudData: boolean
-  cloudBookId: string | null
-}
-
-export type MergeChoice = 'local' | 'cloud' | 'both'
-
-export const ENTITY_TYPES: EntityType[] = ['book', 'account', 'category', 'tag', 'entry', 'subscription']
-
-export const MIN_USER_TOKEN_LENGTH = 8
-export const MAX_TOKEN_LENGTH = 256
-export const MAX_CHANGES_PER_SYNC = 500
-
-export function incomingWins(
-  incoming: Pick<Syncable, 'updatedAt' | 'rev'>,
-  current: Pick<Syncable, 'updatedAt' | 'rev'> | undefined,
-): boolean {
-  if (!current) return true
-  if (incoming.updatedAt !== current.updatedAt) return incoming.updatedAt > current.updatedAt
-  return incoming.rev >= current.rev
-}
-
-export function isEntityType(value: string): value is EntityType {
-  return ENTITY_TYPES.includes(value as EntityType)
+export type LedgerSnapshot = {
+  book: Book
+  entries: Entry[]
+  tags: Tag[]
+  subscriptions: Subscription[]
+  redirects: Record<string, string>
+  version: number
 }
 
 export const TAG_COLOR_PALETTE = [
@@ -236,9 +184,8 @@ export function legacyCategoryTagId(id: string): string {
 }
 
 /**
- * The old entities stay in the log. A real tag with the deterministic ID
- * overrides its projection, even when soft-deleted. No migration writes,
- * duplicate labels or revision races when multiple browsers reconnect.
+ * Preserve imported categories. An explicit tag with the deterministic ID
+ * overrides its projection, even when soft-deleted.
  */
 export function projectLedger(tags: Tag[], categories: LegacyCategory[], entries: LegacyEntry[]) {
   const byId = new Map<string, Tag>()

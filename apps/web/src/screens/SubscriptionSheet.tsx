@@ -1,4 +1,4 @@
-import type { Book, Subscription, SubscriptionCadence, Tag } from '@autobill/shared'
+import { timesOf, type TimeSlot, type Book, type Subscription, type SubscriptionCadence, type Tag } from '@autobill/shared'
 import { Plus } from 'lucide-react'
 import { useRef, useState, type ReactNode } from 'react'
 import { AmountKeypad } from '../components/AmountKeypad'
@@ -6,13 +6,12 @@ import { CompactPicker } from '../components/DateTimePickers'
 import { Overlay } from '../components/Overlay'
 import { EntryTags } from '../components/EntryTags'
 import { EditorActions } from '../components/EditorActions'
-import { createSubscription, deleteSubscription, updateSubscription } from '../db/mutations'
+import { createSubscription, deleteSubscription, updateSubscription } from '../mutations'
 import { useI18n } from '../i18n'
 import { amountFromYuan, amountYuan, EMPTY_AMOUNT, type AmountExpr } from '../lib/amountKeypad'
 import { entryTitle } from '../lib/entryTitle'
 import { nid } from '../lib/id'
 import { centsToYuanInput, yuanToCents } from '../lib/money'
-import { timesOf, type TimeSlot } from '../lib/subscriptionSchedule'
 import { useSwipeToClose } from '../lib/swipeToClose'
 import { firstSortedTagName } from '../lib/tags'
 import { calendarGridStyle, daysInMonth, formatMonthShort, formatMonthYear } from '../lib/time'
@@ -171,7 +170,7 @@ export function SubscriptionSheet({ book, tags, usage, subscription, onClose, on
       enabled,
     }
     if (subscription) await updateSubscription(subscription.id, draft)
-    else await createSubscription({ bookId: book.id, ...draft })
+    else await createSubscription(draft)
     onSaved()
     return true
   }
@@ -269,7 +268,6 @@ export function SubscriptionSheet({ book, tags, usage, subscription, onClose, on
                   />
                 </Field>
                 <EntryTags
-                  bookId={book.id}
                   tags={tags}
                   usage={usage}
                   note={note}

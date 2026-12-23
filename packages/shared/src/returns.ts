@@ -114,23 +114,6 @@ export function validateEntryChange(entries: Entry[], next: Entry) {
   validateGroup(original, [...others, next], Date.now())
 }
 
-// Sync may deliver several dependent changes in any order. Check the resulting
-// snapshot in the server's transaction, never an intermediate version.
-export function validateReturnSnapshot(entries: Entry[]) {
-  const byId = new Map(entries.map((row) => [row.id, row]))
-  for (const row of entries) {
-    if (
-      !row.deletedAt &&
-      (row.originalEntryId !== undefined || row.returnKind !== undefined) &&
-      !isLinkedReturn(row)
-    ) {
-      throw new ReturnError('invalid_link', row.id)
-    }
-  }
-  const now = Date.now()
-  for (const [id, rows] of indexReturns(entries)) validateGroup(byId.get(id), rows, now)
-}
-
 export function linkedOriginal(row: LinkedReturn, byId: Map<string, Entry>) {
   const original = byId.get(row.originalEntryId)
   return original &&
@@ -142,7 +125,7 @@ export function linkedOriginal(row: LinkedReturn, byId: Map<string, Entry>) {
     : undefined
 }
 
-// A projection follows edits to the original tags, even after a later sync.
+// A projection follows edits to the original tags, including later changes.
 // The persisted receipt keeps its own date, note, amount and identity.
 export function inheritReturnTags(entries: Entry[]) {
   const byId = new Map(entries.map((row) => [row.id, row]))

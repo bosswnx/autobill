@@ -1,13 +1,8 @@
-import { isLinkedReturn, type Entry, type TagFilter } from '@autobill/shared'
+import { isLinkedReturn, type Book, type Entry, type TagFilter } from '@autobill/shared'
 import { ChartColumn, Layers, List, Plus, Settings } from 'lucide-react'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { seedIfNeeded } from './db/seed'
-import { fireDueSubscriptions } from './db/fireSubscriptions'
-import { detectHostedOrigin } from './sync/api'
-import { initSync, subscribeSync } from './sync/engine'
-import { usePendingReviews } from './sync/assistant'
-import { isConnected } from './sync/session'
+import { refreshLedger, startSession, useSession } from './api'
 import {
   useBook,
   useBookSnapshot,
@@ -16,7 +11,6 @@ import {
   useTagUsage,
   useTags,
 } from './hooks/useLedger'
-import { ReturnConflict } from './components/ReturnConflict'
 import { BrandMark } from './components/BrandMark'
 import { redirectFilter } from './lib/tags'
 import { inMonth, monthKey } from './lib/time'
@@ -33,11 +27,37 @@ import { StatsScreen } from './screens/StatsScreen'
 const EMPTY_ENTRIES: Entry[] = []
 
 type Screen = 'ledger' | 'tags' | 'stats' | 'settings'
-type Boot = 'loading' | 'login' | 'app' | 'failed'
 
 export default function App() {
-  const [boot, setBoot] = useState<Boot>('loading')
-  const [hostedOrigin, setHostedOrigin] = useState<string | null>(null)
+  const { t } = useI18n()
+  const { status, pending, error } = useSession()
+  const book = useBook()
+  useEffect(startSession, [])
+
+  if (status === 'login') return <LoginScreen />
+  if (status === 'loading') {
+    return (
+      <div className="flex min-h-svh items-center justify-center text-sm text-muted">{t.boot.opening}</div>
+    )
+  }
+  if (status === 'failed' || !book) {
+    return (
+      <main className="flex min-h-svh flex-col items-center justify-center gap-4 p-5">
+        <p role="alert">{error || t.boot.failed}</p>
+        <button
+          type="button"
+          className="rounded-md bg-accent px-4 py-2 text-accent-ink"
+          onClick={() => window.location.reload()}
+        >
+          {t.boot.retry}
+        </button>
+      </main>
+    )
+  }
+  return <LedgerApp book={book} pending={pending} error={error} />
+}
+
+function LedgerApp({ book, pending, error }: { book: Book; pending: number; error: string | null }) {
   const [screen, setScreen] = useState<Screen>('ledger')
   const [month, setMonth] = useState(monthKey())
   const [filter, setFilter] = useState<TagFilter>({})
@@ -45,49 +65,9 @@ export default function App() {
   const [editor, setEditor] = useState<null | { entryId?: string }>(null)
   const { t } = useI18n()
 
-  useEffect(() => {
-    void (async () => {
-      const origin = await detectHostedOrigin()
-      setHostedOrigin(origin)
-      if (origin && !(await isConnected())) {
-        setBoot('login')
-        return
-      }
-      await seedIfNeeded()
-      initSync()
-      setBoot('app')
-    })().catch(() => setBoot('failed'))
-  }, [])
-
-  useEffect(() => {
-    if (boot !== 'app' || !hostedOrigin) return
-    return subscribeSync(() => {
-      void isConnected().then((ok) => {
-        if (!ok) setBoot('login')
-      })
-    })
-  }, [boot, hostedOrigin])
-
-  useEffect(() => {
-    if (boot !== 'app') return
-    void fireDueSubscriptions()
-    const onVis = () => {
-      if (document.visibilityState === 'visible') void fireDueSubscriptions()
-    }
-    document.addEventListener('visibilitychange', onVis)
-    const timer = window.setInterval(() => void fireDueSubscriptions(), 30_000)
-    return () => {
-      document.removeEventListener('visibilitychange', onVis)
-      window.clearInterval(timer)
-    }
-  }, [boot])
-
-  const pending = usePendingReviews(boot === 'app')
-  const book = useBook()
-  const tags = useTags(book?.id)
-  const snapshot = useBookSnapshot(book?.id)
-  const allEntries = snapshot?.report ?? EMPTY_ENTRIES
-  const localEntries = snapshot?.entries ?? allEntries
+  const tags = useTags()
+  const snapshot = useBookSnapshot()
+  const allEntries = snapshot?.entries ?? EMPTY_ENTRIES
   const entries = useMemo(
     () =>
       allEntries
@@ -95,18 +75,10 @@ export default function App() {
         .sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt)),
     [allEntries, month],
   )
-  function openEntry(id: string) {
-    if (localEntries !== allEntries && !localEntries.some((row) => row.id === id)) {
-      // A disputed offline deletion may still be visible in the confirmed report.
-      document.getElementById('return-conflict')?.focus()
-      return
-    }
-    setEditor({ entryId: id })
-  }
   const usage = useTagUsage(allEntries)
   const savings = useSavings(book, allEntries)
 
-  const redirects = useTagRedirects(book?.id)
+  const redirects = useTagRedirects()
   const overview = {
     allEntries,
     month,
@@ -124,47 +96,6 @@ export default function App() {
   useEffect(() => {
     window.scrollTo(0, 0)
   }, [screen])
-
-  if (boot === 'failed') {
-    return (
-      <main className="flex min-h-svh flex-col items-center justify-center gap-4 p-5">
-        <p role="alert">{t.boot.failed}</p>
-        <button
-          type="button"
-          className="rounded-md bg-accent px-4 py-2 text-accent-ink"
-          onClick={() => window.location.reload()}
-        >
-          {t.boot.retry}
-        </button>
-      </main>
-    )
-  }
-  if (boot === 'loading') {
-    return (
-      <div className="flex min-h-svh items-center justify-center text-sm text-muted">{t.boot.opening}</div>
-    )
-  }
-
-  if (boot === 'login') {
-    if (!hostedOrigin) {
-      return (
-        <div className="flex min-h-svh items-center justify-center text-sm text-muted">{t.boot.opening}</div>
-      )
-    }
-    return (
-      <LoginScreen
-        serverUrl={hostedOrigin}
-        onLoggedIn={() => {
-          initSync()
-          setFilter({})
-          setQuery('')
-          setEditor(null)
-          setScreen('ledger')
-          setBoot('app')
-        }}
-      />
-    )
-  }
 
   return (
     <div className="min-h-svh pl-[var(--sal)] pr-[var(--sar)]">
@@ -206,9 +137,8 @@ export default function App() {
         </nav>
         <button
           type="button"
-          disabled={!book}
           onClick={() => setEditor({})}
-          className="mt-4 flex items-center justify-center gap-2 rounded-md bg-ink px-3 py-2 text-left text-sm font-medium text-page hover:opacity-90 disabled:opacity-40"
+          className="mt-4 flex items-center justify-center gap-2 rounded-md bg-ink px-3 py-2 text-left text-sm font-medium text-page hover:opacity-90"
         >
           <Plus size={16} strokeWidth={1.75} />
           {t.nav.addEntry}
@@ -217,23 +147,32 @@ export default function App() {
 
       <div className="flex min-h-svh flex-col desktop:ml-[var(--sidebar-width)]">
         <main className="mx-auto w-full max-w-[var(--content-max)] flex-1 px-5 pb-[calc(6rem+var(--sab))] pt-[calc(2.5rem+var(--sat))] desktop:px-16 desktop:pb-16 desktop:pt-[calc(3rem+var(--sat))]">
-          <ReturnConflict entries={localEntries} onOpen={(id) => setEditor({ entryId: id })} />
+          {error && (
+            <div role="alert" className="mb-5 flex flex-wrap items-center justify-between gap-2 text-sm text-expense">
+              {error}
+              <button
+                type="button"
+                className="rounded-md bg-field px-3 py-2 text-ink hover:bg-field-hover"
+                onClick={() => void refreshLedger().catch(() => {})}
+              >
+                {t.boot.retry}
+              </button>
+            </div>
+          )}
           <div key={screen} className="anim-page">
-            {screen === 'ledger' && book && (
+            {screen === 'ledger' && (
               <LedgerScreen
                 {...overview}
                 bookId={book.id}
                 currency={book.currency}
                 entries={entries}
-                onOpenEntry={openEntry}
+                onOpenEntry={(id) => setEditor({ entryId: id })}
               />
             )}
-            {screen === 'ledger' && !book && <MissingBook onSettings={() => setScreen('settings')} />}
-            {screen === 'stats' && book && (
+            {screen === 'stats' && (
               <StatsScreen {...overview} book={book} onOpenLedger={() => setScreen('ledger')} />
             )}
-            {screen === 'stats' && !book && <MissingBook onSettings={() => setScreen('settings')} />}
-            {screen === 'tags' && book && (
+            {screen === 'tags' && (
               <ManageScreen
                 book={book}
                 tags={tags}
@@ -245,8 +184,7 @@ export default function App() {
                 }}
               />
             )}
-            {screen === 'tags' && !book && <MissingBook onSettings={() => setScreen('settings')} />}
-            {screen === 'settings' && <SettingsScreen hosted={Boolean(hostedOrigin)} pending={pending} />}
+            {screen === 'settings' && <SettingsScreen pending={pending} />}
           </div>
         </main>
 
@@ -271,10 +209,9 @@ export default function App() {
               />
               <button
                 type="button"
-                disabled={!book}
                 onClick={() => setEditor({})}
                 aria-label={t.nav.addEntry}
-                className="mx-auto grid size-11 place-items-center rounded-full bg-ink text-page transition-transform active:scale-95 disabled:opacity-40"
+                className="mx-auto grid size-11 place-items-center rounded-full bg-ink text-page transition-transform active:scale-95"
               >
                 <Plus size={24} strokeWidth={1.75} />
               </button>
@@ -301,10 +238,10 @@ export default function App() {
         )}
       </div>
 
-      {editor && book && (
+      {editor && (
         <EntryEditor
           key={editor.entryId ?? 'new'}
-          entries={localEntries}
+          entries={allEntries}
           onOpen={(id) => setEditor({ entryId: id })}
           book={book}
           tags={tags}
@@ -313,22 +250,6 @@ export default function App() {
           onClose={() => setEditor(null)}
         />
       )}
-    </div>
-  )
-}
-
-function MissingBook({ onSettings }: { onSettings: () => void }) {
-  const { t } = useI18n()
-  return (
-    <div className="flex flex-col gap-3 pt-8">
-      <p className="text-sm text-muted">{t.missingBook.body}</p>
-      <button
-        type="button"
-        onClick={onSettings}
-        className="self-start rounded-md bg-accent px-3 py-1.5 text-sm text-accent-ink"
-      >
-        {t.missingBook.goSettings}
-      </button>
     </div>
   )
 }
@@ -394,7 +315,7 @@ function EntryEditor({
 }: {
   entries: Entry[]
   onOpen: (id: string) => void
-  book: NonNullable<ReturnType<typeof useBook>>
+  book: Book
   tags: ReturnType<typeof useTags>
   usage: Record<string, number>
   entryId?: string

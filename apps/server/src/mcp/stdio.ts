@@ -3,7 +3,6 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
-import { normalizeBaseUrl } from './mint.ts'
 
 /**
  * stdio bridge for MCP clients that cannot speak Streamable HTTP (for example
@@ -11,21 +10,10 @@ import { normalizeBaseUrl } from './mint.ts'
  * AutoBill server. Nothing may be written to stdout except MCP messages.
  */
 
-const env = (name: string): string | undefined => {
-  const legacy = name.startsWith('AUTOBILL_')
-    ? [name.replace('AUTOBILL_', 'TAGBILL_'), name.replace('AUTOBILL_', 'TAGLEDGER_')]
-    : []
-  for (const key of [name, ...legacy]) {
-    const value = process.env[key]?.trim()
-    if (value) return value
-  }
-  return undefined
-}
+const base = process.env.AUTOBILL_MCP_URL?.trim().replace(/\/+$/, '')
+const token = process.env.AUTOBILL_MCP_TOKEN?.trim()
 
-const serverUrl = normalizeBaseUrl(env('AUTOBILL_MCP_URL') ?? '')
-const token = env('AUTOBILL_MCP_TOKEN') ?? ''
-
-if (!serverUrl) {
+if (!base) {
   console.error('AUTOBILL_MCP_URL is required, for example https://ledger.example.com')
   process.exit(1)
 }
@@ -35,6 +23,7 @@ if (!token) {
   process.exit(1)
 }
 
+const serverUrl = /^https?:\/\//i.test(base) ? base : `https://${base}`
 const client = new Client({ name: 'autobill-bridge', version: '0.3.0' })
 await client.connect(
   new StreamableHTTPClientTransport(new URL(`${serverUrl}/mcp`), {

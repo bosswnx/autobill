@@ -31,14 +31,9 @@ export const zh = {
   },
 
   boot: {
-    failed: '暂时无法打开账本，请检查浏览器是否允许本地存储。',
+    failed: '暂时无法打开账本，请检查网络连接后重试。',
     retry: '重新加载',
     opening: '正在打开账本…',
-  },
-
-  missingBook: {
-    body: '还没有账本。去设置里连接同步，或重新打开应用创建本地账本。',
-    goSettings: '去设置',
   },
 
   returns: {
@@ -64,7 +59,7 @@ export const zh = {
     attach: '关联原支出',
     original: '原支出',
     linked: '继承原支出标签',
-    unlinkable: '找不到原支出，请同步后重试或删除这条返还记录。',
+    unlinkable: '找不到原支出，请刷新页面后重试。',
     noDelete: '这笔支出已有关联返还。如需删除或改成收入，请先处理关联记录。',
     deleteTitle: '删除这笔返还？',
     deleteHint: '原支出会保留，实际支出和存款将重新计算。',
@@ -72,9 +67,6 @@ export const zh = {
     who: '例如小明转回的餐费',
     noTags: '原单未打标签',
     view: '查看关联账单',
-    restore: '恢复云端原单',
-    resolve: '核对流水',
-    review: '返还需要核对',
     errors: {
       invalid_link: '请选择有效的原支出和返还类型。',
       missing_original: '原支出不存在，请重新选择。',
@@ -256,10 +248,8 @@ export const zh = {
       dark: '暗色',
       system: '跟随系统',
     },
-    wipe: '清空本机数据',
-    wipeHint: '本机的账本、标签、订阅和流水都会删掉，无法恢复。云端和其他设备不受影响。',
-    wipeWait: (n: number) => `${n} 秒后可确认`,
-    wipeConfirm: '确认清空',
+    signOut: '退出登录',
+    signingOut: '正在退出…',
   },
 
   savings: {
@@ -267,59 +257,23 @@ export const zh = {
     amountRequired: '请输入金额',
   },
 
-  sync: {
-    title: '同步',
-    connectedTo: (host: string) => `已连接到 ${host}`,
-    syncing: '正在同步…',
-    neverSynced: '尚未同步',
-    lastSynced: (when: string) => `上次同步 ${when}`,
-    syncNow: '立即同步',
-    disconnect: '断开',
-    confirmDisconnect: '确认断开',
-    disconnectHint: '断开只取消这台设备的同步，本机账本还在。云端和其他设备不受影响。',
-    hostedHint: '这个网页就在同步服务器上。填这台服务器的密钥和你的用户 token，就能把浏览器当一台终端。',
-    connectHint: '连接服务器以同步账本',
-    serverUrl: '服务器地址',
-    targetKey: '服务器密钥',
-    userToken: '用户 token',
-    tokenPlaceholder: (n: number) => `至少${n}位`,
-    connect: '连接',
-    connecting: '连接中…',
-    urlRequired: '请填写服务器地址',
-    targetKeyRequired: '请填写服务器密钥',
-    tokenMin: (n: number) => `用户 token 至少 ${n} 位`,
-    errors: {
-      invalidTargetKey: '服务器密钥不对',
-      invalidUserToken: '用户 token 至少 8 位',
-      unauthorized: '同步凭证失效，请重新登录',
-      rateLimited: '尝试太频繁，稍后再试',
-      payloadTooLarge: '这次要同步的数据太大',
-      returnConflict: '返还与云端记录冲突。这笔支出暂按已同步金额统计。请核对本机记录后再同步。',
-      invalidChange: '有一条本地记录服务端无法接受',
-      network: '连不上服务器',
-      failed: '同步失败',
-    },
+  api: {
+    invalidPassword: '密码不正确，请重新输入。',
+    unauthorized: '登录已过期，请重新登录。',
+    rateLimited: '尝试次数过多，请稍后再试。',
+    network: '无法连接服务器，请检查网络后重试。',
+    failed: '操作失败，请稍后重试。',
+    payloadTooLarge: '提交的内容过大，请减少内容后重试。',
+    invalidInput: '请检查填写的内容后重试。',
   },
 
   login: {
-    subtitle: '同步服务器',
     title: '登录',
-    hint: '输入服务器密钥和用户 token，登录后即可在此浏览器同步账本。',
-    enter: '进入',
+    password: '密码',
+    show: '显示密码',
+    hide: '隐藏密码',
+    enter: '进入账本',
     verifying: '验证中…',
-  },
-
-  merge: {
-    title: '两边都有账本',
-    hint: '本机和云端都有数据。请选择要保留的账本，覆盖操作无法撤销。',
-    confirmCloud: '确认覆盖本机',
-    confirmLocal: '确认覆盖云端',
-    localTitle: '用本机覆盖云端',
-    localDetail: '云端现有记录会清掉，换成这台设备上的账。',
-    cloudTitle: '用云端覆盖本机',
-    cloudDetail: '这台设备上的记录会清掉，换成云端那本账。',
-    bothTitle: '两边都留',
-    bothDetail: '流水、标签和订阅都会保留。同名标签可能出现两份，存款以较新的设置为准。',
   },
 
   pickers: {
@@ -366,23 +320,6 @@ export const zh = {
     backspaceHint: '退格，长按清零',
     plusTimesHint: '加号，再按改为乘号',
     minusDivHint: '减号，再按改为除号',
-  },
-
-  seed: {
-    bookName: '日常',
-    tags: {
-      food: '餐饮',
-      coffee: '咖啡',
-      transit: '交通',
-      salary: '工资',
-      daily: '日用',
-      shopping: '购物',
-    },
-    notes: {
-      luckin: '瑞幸',
-      metro: '地铁',
-      salary: '工资',
-    },
   },
 
   iconCategory: {

@@ -48,14 +48,9 @@ export const en: typeof zh = {
   },
 
   boot: {
-    failed: 'Could not open your ledger. Check that this browser allows local storage.',
+    failed: 'Could not open your ledger. Check your connection and try again.',
     retry: 'Reload',
     opening: 'Opening your ledger…',
-  },
-
-  missingBook: {
-    body: 'No ledger yet. Connect sync in Settings, or reopen the app to create a local book.',
-    goSettings: 'Go to Settings',
   },
 
   returns: {
@@ -81,7 +76,7 @@ export const en: typeof zh = {
     attach: 'Link to a purchase',
     original: 'Purchase',
     linked: 'Tags from the purchase',
-    unlinkable: 'Purchase not found. Sync and retry, or delete this return.',
+    unlinkable: 'Purchase not found. Refresh the page and try again.',
     noDelete: 'Remove linked returns before deleting this expense or changing it to income.',
     deleteTitle: 'Delete this return?',
     deleteHint: 'The expense will be kept. Actual cost and savings will be recalculated.',
@@ -89,9 +84,6 @@ export const en: typeof zh = {
     who: 'For example, Alex’s share of lunch',
     noTags: 'Purchase has no tags',
     view: 'View purchase',
-    restore: 'Restore cloud expense',
-    resolve: 'Review entry',
-    review: 'Review return',
     errors: {
       invalid_link: 'Choose an expense and a return type.',
       missing_original: 'Purchase not found. Choose another expense.',
@@ -279,11 +271,8 @@ export const en: typeof zh = {
       dark: 'Dark',
       system: 'System',
     },
-    wipe: 'Erase local data',
-    wipeHint:
-      'This device’s ledger, tags, subscriptions, and entries will be deleted and cannot be undone. Cloud and other devices are unchanged.',
-    wipeWait: (n: number) => `Wait ${n}s to confirm`,
-    wipeConfirm: 'Erase now',
+    signOut: 'Sign out',
+    signingOut: 'Signing out…',
   },
 
   savings: {
@@ -291,63 +280,23 @@ export const en: typeof zh = {
     amountRequired: 'Enter an amount',
   },
 
-  sync: {
-    title: 'Sync',
-    connectedTo: (host: string) => `Connected to ${host}`,
-    syncing: 'Syncing…',
-    neverSynced: 'Not synced yet',
-    lastSynced: (when: string) => `Last synced ${when}`,
-    syncNow: 'Sync now',
-    disconnect: 'Disconnect',
-    confirmDisconnect: 'Confirm disconnect',
-    disconnectHint:
-      'Disconnect only stops sync on this device. Your local ledger stays. Cloud and other devices are unchanged.',
-    hostedHint:
-      'This page is served by the sync server. Enter this server’s target key and your user token to use the browser as a device.',
-    connectHint: 'Connect a server to sync the ledger.',
-    serverUrl: 'Server URL',
-    targetKey: 'Server key',
-    userToken: 'User token',
-    tokenPlaceholder: (n: number) => `At least ${n} characters`,
-    connect: 'Connect',
-    connecting: 'Connecting…',
-    urlRequired: 'Enter the server URL',
-    targetKeyRequired: 'Enter the server key',
-    tokenMin: (n: number) => `User token must be at least ${n} characters`,
-    errors: {
-      invalidTargetKey: 'Wrong server key',
-      invalidUserToken: 'User token must be at least 8 characters',
-      unauthorized: 'Sync credentials expired. Sign in again.',
-      rateLimited: 'Too many attempts. Try again later.',
-      payloadTooLarge: 'This sync payload is too large',
-      returnConflict:
-        'A return conflicts with cloud data. This purchase uses synced amounts in reports until you resolve the conflict.',
-      invalidChange: 'The server rejected a local record',
-      network: 'Could not reach the server',
-      failed: 'Sync failed',
-    },
+  api: {
+    invalidPassword: 'Incorrect password. Please try again.',
+    unauthorized: 'Your session expired. Sign in again.',
+    rateLimited: 'Too many attempts. Try again later.',
+    network: 'Could not reach the server. Check your connection and try again.',
+    failed: 'Could not complete this action. Try again later.',
+    payloadTooLarge: 'The submission is too large. Reduce its size and try again.',
+    invalidInput: 'Check your input and try again.',
   },
 
   login: {
-    subtitle: 'Sync server',
     title: 'Sign in',
-    hint: 'The first time you open this browser, confirm with the server key and your user token. After that, this browser is a device.',
-    enter: 'Continue',
+    password: 'Password',
+    show: 'Show password',
+    hide: 'Hide password',
+    enter: 'Open ledger',
     verifying: 'Verifying…',
-  },
-
-  merge: {
-    title: 'Both sides have data',
-    hint: 'This device and the cloud both have a ledger. Pick one option — they will not be auto-merged.',
-    confirmCloud: 'Replace local data',
-    confirmLocal: 'Replace cloud data',
-    localTitle: 'Keep this device, replace cloud',
-    localDetail: 'Cloud records will be cleared and replaced with this device’s ledger.',
-    cloudTitle: 'Keep cloud, replace this device',
-    cloudDetail: 'Records on this device will be cleared and replaced with the cloud ledger.',
-    bothTitle: 'Keep both',
-    bothDetail:
-      'Entries, tags, and subscriptions from both sides are kept. Tags with the same name may appear twice. Savings uses the newer value.',
   },
 
   pickers: {
@@ -394,23 +343,6 @@ export const en: typeof zh = {
     backspaceHint: 'Backspace, hold to clear',
     plusTimesHint: 'Plus, tap again for multiply',
     minusDivHint: 'Minus, tap again for divide',
-  },
-
-  seed: {
-    bookName: 'Daily',
-    tags: {
-      food: 'Dining',
-      coffee: 'Coffee',
-      transit: 'Transit',
-      salary: 'Salary',
-      daily: 'Everyday',
-      shopping: 'Shopping',
-    },
-    notes: {
-      luckin: 'Luckin',
-      metro: 'Metro',
-      salary: 'Salary',
-    },
   },
 
   iconCategory: {

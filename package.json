@@ -12,7 +12,6 @@
     "server": "npm run dev -w @autobill/server",
     "server:start": "npm run start -w @autobill/server",
     "mcp": "npm run mcp -w @autobill/server",
-    "mcp:token": "npm run mcp:token -w @autobill/server",
     "serve": "npm run build && npm run server:start",
     "test": "tsx --test packages/shared/test/*.test.ts apps/web/test/*.test.ts apps/server/test/*.test.ts",
     "check": "tsc -p apps/server/tsconfig.json --noEmit && npm run build && npm run lint -w @autobill/web"

@@ -3,7 +3,7 @@ import type { AssistantRequest } from '@autobill/shared'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import type { Hono } from 'hono'
 import { z } from 'zod'
-import { cloudBookId, getDb, maxSeq, withTxn, type DeviceRow } from '../db.ts'
+import { getDb, ledgerVersion, readBook, withTxn } from '../db.ts'
 import { applyActions, proposal } from './approval-actions.ts'
 import type { Agent } from './store.ts'
 
@@ -17,7 +17,6 @@ type Row = {
   id: string
   device_id: string
   device_name: string
-  book_id: string
   reason: string
   status: AssistantRequest['status']
   actions: string
@@ -31,7 +30,7 @@ function view(row: Row): AssistantRequest {
   return {
     id: row.id,
     deviceName: row.device_name,
-    bookId: row.book_id,
+    bookId: readBook().id,
     reason: row.reason,
     status: row.status,
     createdAt: row.created_at,
@@ -41,40 +40,31 @@ function view(row: Row): AssistantRequest {
   }
 }
 
-// A later sync can alter the effects of a batch even without changing the
-// primary edit target (e.g. another entry can start using a tag to be merged).
-// Check the entire space cursor inside the same transaction as each decision.
-function refresh(spaceId: string) {
+// Even a new, unrelated-looking entry can change the impact of a tag merge.
+// Refresh and decide against the same transaction and ledger version.
+function refresh() {
   const now = new Date().toISOString()
-  const bookId = cloudBookId(spaceId) ?? ''
-  const seq = maxSeq(spaceId)
+  const version = ledgerVersion()
   getDb()
-    .prepare(
-      `
-    UPDATE assistant_requests SET status = CASE WHEN expires_at <= ? THEN 'expired' ELSE 'stale' END
-    WHERE space_id = ? AND status = 'pending'
-      AND (expires_at <= ? OR book_id <> ? OR base_seq <> ?)
-  `,
-    )
-    .run(now, spaceId, now, bookId, seq)
-  return { now, bookId, seq }
+    .prepare(`
+      UPDATE assistant_reviews SET status = CASE WHEN expires_at <= ? THEN 'expired' ELSE 'stale' END
+      WHERE status = 'pending' AND (expires_at <= ? OR base_version <> ?)
+    `)
+    .run(now, now, version)
+  return { now, version }
 }
 
 function assistant(agent: Agent) {
   const row = getDb()
-    .prepare(
-      `
-    SELECT name FROM devices WHERE space_id = ? AND device_id = ? AND scope = 'assistant'
-  `,
-    )
-    .get(agent.spaceId, agent.deviceKey) as { name: string } | undefined
+    .prepare('SELECT name FROM assistant_tokens WHERE id = ?')
+    .get(agent.deviceKey) as { name: string } | undefined
   if (!row) throw new Error('Assistant access has been revoked.')
   return row
 }
 
 // Use the actual store mutations, in order, so the second step sees the
 // first step's effects. This nested SQLite savepoint always rolls back,
-// including generated change rows, revisions and sequence allocations.
+// including all data and version changes.
 function preview(agent: Agent, input: Proposal) {
   const rollback = new Error('rollback preview')
   let result = ''
@@ -94,16 +84,9 @@ function propose(agent: Agent, input: Proposal): AssistantRequest {
   if (Buffer.byteLength(actions) > MAX_BYTES) throw new Error('Split this request into smaller batches.')
   return withTxn(() => {
     const device = assistant(agent)
-    const { now, bookId, seq } = refresh(agent.spaceId)
-    if (!bookId) throw new Error('Connect and sync a book first.')
+    const { now, version } = refresh()
     const db = getDb()
-    const pending = db
-      .prepare(
-        `
-      SELECT * FROM assistant_requests WHERE space_id = ? AND status = 'pending'
-    `,
-      )
-      .all(agent.spaceId) as Row[]
+    const pending = db.prepare("SELECT * FROM assistant_reviews WHERE status = 'pending'").all() as Row[]
     // Retries of an identical pending batch return the same review item.
     const duplicate = pending.find((row) => row.device_id === agent.deviceKey && row.actions === actions)
     if (duplicate) return view(duplicate)
@@ -115,18 +98,16 @@ function propose(agent: Agent, input: Proposal): AssistantRequest {
     const expiresAt = new Date(Date.parse(now) + LIFETIME_MS).toISOString()
     db.prepare(
       `
-      INSERT INTO assistant_requests (
-        id, space_id, book_id, device_id, device_name, base_seq,
+      INSERT INTO assistant_reviews (
+        id, device_id, device_name, base_version,
         reason, actions, preview, status, created_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
     `,
     ).run(
       id,
-      agent.spaceId,
-      bookId,
       agent.deviceKey,
       device.name,
-      seq,
+      version,
       input.reason,
       actions,
       items,
@@ -135,7 +116,7 @@ function propose(agent: Agent, input: Proposal): AssistantRequest {
     )
     return {
       id,
-      bookId,
+      bookId: readBook().id,
       deviceName: device.name,
       reason: input.reason,
       status: 'pending',
@@ -150,15 +131,10 @@ function propose(agent: Agent, input: Proposal): AssistantRequest {
 function getRequest(agent: Agent, id: string) {
   return withTxn(() => {
     assistant(agent)
-    const { bookId } = refresh(agent.spaceId)
+    refresh()
     const row = getDb()
-      .prepare(
-        `
-      SELECT * FROM assistant_requests
-      WHERE id = ? AND space_id = ? AND book_id = ? AND device_id = ?
-    `,
-      )
-      .get(id, agent.spaceId, bookId, agent.deviceKey) as Row | undefined
+      .prepare('SELECT * FROM assistant_reviews WHERE id = ? AND device_id = ?')
+      .get(id, agent.deviceKey) as Row | undefined
     if (!row) throw new Error('Change request not found.')
     return view(row)
   })
@@ -204,37 +180,29 @@ export function registerApprovalTools(server: McpServer, agent: Agent) {
   )
 }
 
-function inbox(spaceId: string) {
+function inbox() {
   return withTxn(() => {
-    const { bookId } = refresh(spaceId)
+    refresh()
     const rows = getDb()
-      .prepare(
-        `
-      SELECT * FROM assistant_requests WHERE space_id = ? AND book_id = ?
-      ORDER BY (status = 'pending') DESC, created_at DESC LIMIT 50
-    `,
-      )
-      .all(spaceId, bookId) as Row[]
+      .prepare(`
+        SELECT * FROM assistant_reviews
+        ORDER BY (status = 'pending') DESC, created_at DESC LIMIT 50
+      `)
+      .all() as Row[]
     return rows.map(view)
   })
 }
 
-function decide(owner: DeviceRow, id: string, choice: Decision) {
+function decide(id: string, choice: Decision) {
   return withTxn(() => {
     const db = getDb()
-    const { bookId, now } = refresh(owner.space_id)
-    const row = db
-      .prepare(
-        `
-      SELECT * FROM assistant_requests WHERE id = ? AND space_id = ? AND book_id = ?
-    `,
-      )
-      .get(id, owner.space_id, bookId) as Row | undefined
+    const { now } = refresh()
+    const row = db.prepare('SELECT * FROM assistant_reviews WHERE id = ?').get(id) as Row | undefined
     if (!row) return undefined
     if (row.status !== 'pending') return { request: view(row), conflict: true }
 
     if (choice === 'approve') {
-      const agent = { spaceId: owner.space_id, deviceKey: row.device_id }
+      const agent = { deviceKey: row.device_id }
       assistant(agent)
       // The Web client can only choose a decision. Apply exactly the persisted
       // proposal, with a final comparison against the preview the user saw.
@@ -246,59 +214,42 @@ function decide(owner: DeviceRow, id: string, choice: Decision) {
         })
       } catch (error) {
         if (error !== changed) throw error
-        db.prepare("UPDATE assistant_requests SET status = 'stale' WHERE id = ? AND space_id = ?").run(
-          id,
-          owner.space_id,
-        )
+        db.prepare("UPDATE assistant_reviews SET status = 'stale' WHERE id = ?").run(id)
         return { request: view({ ...row, status: 'stale' }), conflict: true }
       }
     }
 
     const status = choice === 'approve' ? 'approved' : 'rejected'
     const update = db
-      .prepare(
-        `
-      UPDATE assistant_requests SET status = ?, decided_at = ?, reviewer_id = ?
-      WHERE id = ? AND space_id = ? AND book_id = ? AND status = 'pending'
-    `,
-      )
-      .run(status, now, owner.device_id, id, owner.space_id, bookId)
+      .prepare("UPDATE assistant_reviews SET status = ?, decided_at = ? WHERE id = ? AND status = 'pending'")
+      .run(status, now, id)
     if (update.changes !== 1) throw new Error('The request was already processed.')
     return { request: view({ ...row, status, decided_at: now }), conflict: false }
   })
 }
 
-export function mountApprovals(app: Hono, authDevice: (header: string | undefined) => DeviceRow | undefined) {
+// Owner session middleware protects all /v1/assistant routes.
+export function mountApprovals(app: Hono) {
   app.get('/v1/assistant/pending', (c) => {
-    const owner = authDevice(c.req.header('Authorization'))
-    if (owner?.scope !== 'web') return c.json({ error: 'unauthorized' }, 401)
     return c.json(
       withTxn(() => {
-        const { bookId, seq } = refresh(owner.space_id)
+        const { version } = refresh()
         const count = getDb()
-          .prepare(
-            "SELECT COUNT(*) FROM assistant_requests WHERE space_id = ? AND book_id = ? AND status = 'pending'",
-          )
+          .prepare("SELECT COUNT(*) FROM assistant_reviews WHERE status = 'pending'")
           .pluck()
-          .get(owner.space_id, bookId) as number
-        return { count, cursor: String(seq) }
+          .get() as number
+        return { count, version }
       }),
     )
   })
 
-  app.get('/v1/assistant/requests', (c) => {
-    const owner = authDevice(c.req.header('Authorization'))
-    if (owner?.scope !== 'web') return c.json({ error: 'unauthorized' }, 401)
-    return c.json({ requests: inbox(owner.space_id) })
-  })
+  app.get('/v1/assistant/requests', (c) => c.json({ requests: inbox() }))
 
   app.post('/v1/assistant/requests/:id/decision', async (c) => {
     const input = decision.safeParse(await c.req.json().catch(() => null))
-    const owner = authDevice(c.req.header('Authorization'))
-    if (owner?.scope !== 'web') return c.json({ error: 'unauthorized' }, 401)
     if (!input.success) return c.json({ error: 'invalid_decision' }, 400)
 
-    const outcome = decide(owner, c.req.param('id'), input.data.decision)
+    const outcome = decide(c.req.param('id'), input.data.decision)
     if (!outcome) return c.json({ error: 'not_found' }, 404)
     const { request } = outcome
     if (outcome.conflict) return c.json({ error: request.status, request }, 409)

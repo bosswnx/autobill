@@ -1,26 +1,17 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
 import { afterEach, beforeEach, test } from 'node:test'
 import { Hono } from 'hono'
-import { legacyCategoryTagId, type Change } from '@autobill/shared'
-import { hashSecret } from '../src/crypto.ts'
-import {
-  applyEntity,
-  changesAfter,
-  getDb,
-  insertChange,
-  insertSpace,
-  maxSeq,
-  openDb,
-  upsertDevice,
-} from '../src/db.ts'
+import { legacyCategoryTagId, type EntityType } from '@autobill/shared'
+import { getDb, getEntityRow, ledgerVersion, listEntityRows, openDb, putEntity } from '../src/db.ts'
+import { issueAssistant, mountAssistants } from '../src/mcp/devices.ts'
+import { mountApprovals } from '../src/mcp/approvals.ts'
 import { mountMcp } from '../src/mcp/http.ts'
 import {
   createEntry,
   createSubscription,
   createTag,
   deleteTag,
-  ensureBook,
+  getBook,
   getEntry,
   ledgerInfo,
   listEntries,
@@ -33,13 +24,12 @@ import {
   updateTag,
 } from '../src/mcp/store.ts'
 
-const agent = { spaceId: 'test-space', deviceKey: 'test-device' }
+const agent = { deviceKey: 'test-device' }
 const occurredAt = '2026-04-10 11:30'
 const timestamp = new Date().toISOString()
 
 beforeEach(() => {
   openDb(':memory:')
-  insertSpace({ id: agent.spaceId, space_key: 'test', created_at: timestamp })
 })
 afterEach(() => {
   getDb().close()
@@ -83,7 +73,7 @@ test('income and expense share tags, matching any or all never double counts a t
   assert.deepEqual(updateEntry(agent, lunch.id, { type: 'income' }).tagIds, lunch.tagIds)
 })
 
-test('linking, archiving, merging and deleting preserve money and subscriptions in the sync log', () => {
+test('linking, archiving, merging and deleting preserve money and subscriptions in one transaction', () => {
   const meal = createTag(agent, { name: '餐饮' })
   const sushi = createTag(agent, { name: '寿司', linkedTagIds: [meal.id] })
   const takeaway = createTag(agent, { name: '外卖', linkedTagIds: [sushi.id] })
@@ -101,12 +91,12 @@ test('linking, archiving, merging and deleting preserve money and subscriptions 
   assert.equal(listEntries(agent, { tagIds: [sushi.id] }).length, 1)
   assert.throws(() => createEntry(agent, { amountCents: 5, tagIds: [sushi.id] }), /archived/)
   assert.throws(() => mergeTag(agent, roll.id, sushi.id), /restore/)
-  const cursor = maxSeq(agent.spaceId)
+  const version = ledgerVersion()
   mergeTag(agent, sushi.id, roll.id)
-  const changes = changesAfter(agent.spaceId, cursor)
-  assert.deepEqual(new Set(changes.map((row) => row.entityId)),
-    new Set([entry.id, sub.id, takeaway.id, roll.id, sushi.id]))
-  assert.ok(changes.every((change) => change.rev > 1 && change.seq > cursor))
+  assert.equal(ledgerVersion(), version + 5)
+  for (const { id } of [entry, sub, takeaway, roll, sushi]) {
+    assert.ok(getEntityRow(id)!.rev > 1)
+  }
   assert.deepEqual(getEntry(agent, entry.id).tagIds, [takeaway.id, roll.id, meal.id])
   assert.deepEqual(listSubscriptions(agent)[0].tagIds, [roll.id])
   assert.deepEqual(listTags(agent, takeaway.name)[0].linkedTagIds, [roll.id])
@@ -134,31 +124,26 @@ test('archived links are preserved, new links skip archived tags and tag names i
     [coffee.id, beverage.id])
 })
 
-test('a failed merge rolls back every row and every change', () => {
+test('a failed merge rolls back rows and the ledger version', () => {
   const first = createTag(agent, { name: '咖啡' })
   const second = createTag(agent, { name: '饮品' })
   const entry = createEntry(agent, { amountCents: 1900, tagIds: [first.id] })
-  const cursor = maxSeq(agent.spaceId)
+  const version = ledgerVersion()
   getDb().exec(`
-    CREATE TRIGGER fail_tag_write BEFORE INSERT ON changes WHEN NEW.entity = 'tag'
+    CREATE TRIGGER fail_tag_write BEFORE INSERT ON ledger_entities WHEN NEW.entity = 'tag'
     BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;
   `)
   assert.throws(() => mergeTag(agent, first.id, second.id), /simulated failure/)
   assert.deepEqual(getEntry(agent, entry.id).tagIds, [first.id])
   assert.equal(listTags(agent).length, 2)
-  assert.equal(maxSeq(agent.spaceId), cursor)
+  assert.equal(ledgerVersion(), version)
 })
 
 test('legacy categories are projected without rewriting history, and a tombstone wins', () => {
-  const bookId = ensureBook(agent).id
+  const bookId = getBook(agent).id
   const base = { bookId, createdAt: timestamp, updatedAt: timestamp, rev: 9, deletedAt: null }
-  function legacy(entity: Change['entity'], id: string, data: Record<string, unknown>) {
-    const change: Change = {
-      id: randomUUID(), bookId, entity, entityId: id, rev: base.rev,
-      payload: { ...data, ...base, id }, deviceId: 'older-web', createdAt: timestamp,
-    }
-    insertChange(agent.spaceId, change)
-    applyEntity(agent.spaceId, change)
+  function legacy(entity: EntityType, id: string, data: Record<string, unknown>) {
+    putEntity(entity, { ...data, ...base, id })
   }
   legacy('tag', 'income', { name: '旅行', kind: 'income', color: '#333333' })
   legacy('category', 'root', { name: '旅行', parentId: null, kind: 'expense', color: '#555555' })
@@ -167,17 +152,17 @@ test('legacy categories are projected without rewriting history, and a tombstone
     type: 'expense', currency: 'CNY', amountCents: 42000, note: '往返机票', occurredAt: timestamp,
     categoryId: 'child', tagIds: ['missing'],
   })
-  const cursor = maxSeq(agent.spaceId)
+  const version = ledgerVersion()
   const parent = legacyCategoryTagId('root')
   const child = legacyCategoryTagId('child')
   assert.deepEqual(getEntry(agent, 'flight').tagIds, [parent, child])
   assert.equal(listTags(agent).length, 3)
   assert.ok(listTags(agent).every((tag) => !('kind' in tag)))
   assert.throws(() => createEntry(agent, { tagNames: ['旅行'], amountCents: 42 }), /ambiguous/)
-  assert.equal(maxSeq(agent.spaceId), cursor)
+  assert.equal(ledgerVersion(), version)
 
   updateTag(agent, child, { name: '航班' })
-  assert.equal(changesAfter(agent.spaceId, cursor)[0].rev, 10)
+  assert.equal(getEntityRow(child)?.rev, 10)
   assert.deepEqual(getEntry(agent, 'flight').tagNames, ['旅行', '航班'])
   mergeTag(agent, parent, 'income')
   assert.deepEqual(getEntry(agent, 'flight').tagIds, ['income', child])
@@ -186,31 +171,25 @@ test('legacy categories are projected without rewriting history, and a tombstone
   assert.equal(listTags(agent).length, 1)
   assert.deepEqual(getEntry(agent, 'flight').tagIds, ['income'])
   assert.equal(ledgerInfo(agent).savingsCents, -42000)
-  assert.ok(changesAfter(agent.spaceId, cursor).every((row) => row.entity !== 'category'))
+  assert.ok(listEntityRows('category').every((row) => row.rev === base.rev))
 })
 
-test('late changes from an offline browser follow merge chains across entries and schedules', () => {
-  const bookId = ensureBook(agent).id
+test('legacy references follow merge chains across entries and schedules', () => {
+  const bookId = getBook(agent).id
   const a = createTag(agent, { name: 'A' })
   const b = createTag(agent, { name: 'B' })
   const c = createTag(agent, { name: 'C' })
   mergeTag(agent, a.id, b.id)
   mergeTag(agent, b.id, c.id)
-  function sync(entity: Change['entity'], id: string, data: Record<string, unknown>) {
-    const change: Change = {
-      id: randomUUID(), bookId, entity, entityId: id, rev: 2,
-      payload: {
-        ...data, id, bookId, rev: 2, createdAt: timestamp, updatedAt: timestamp, deletedAt: null,
-      },
-      deviceId: 'offline-web', createdAt: timestamp,
-    }
-    insertChange(agent.spaceId, change)
-    applyEntity(agent.spaceId, change)
+  function legacy(entity: EntityType, id: string, data: Record<string, unknown>) {
+    putEntity(entity, {
+      ...data, id, bookId, rev: 2, createdAt: timestamp, updatedAt: timestamp, deletedAt: null,
+    })
   }
   const late = { type: 'expense', currency: 'CNY', amountCents: 120, note: '', tagIds: [a.id, b.id] }
-  sync('entry', 'late-entry', { ...late, occurredAt: timestamp })
-  sync('subscription', 'late-sub', { ...late, enabled: false })
-  sync('tag', 'late-tag', { name: 'Late', color: '#000000', linkedTagIds: [a.id, b.id] })
+  legacy('entry', 'late-entry', { ...late, occurredAt: timestamp })
+  legacy('subscription', 'late-sub', { ...late, enabled: false })
+  legacy('tag', 'late-tag', { name: 'Late', color: '#000000', linkedTagIds: [a.id, b.id] })
   assert.deepEqual(listSubscriptions(agent)[0].tagIds, [c.id])
   assert.deepEqual(listEntries(agent, {})[0].tagIds, [c.id])
   assert.deepEqual(listTags(agent, 'Late')[0].linkedTagIds, [c.id])
@@ -222,11 +201,8 @@ test('late changes from an offline browser follow merge chains across entries an
 test('MCP HTTP exposes shared tag tools and rejects retired fields before writing', async () => {
   const app = new Hono()
   mountMcp(app)
-  const token = randomUUID()
-  upsertDevice({
-    id: randomUUID(), device_id: agent.deviceKey, space_id: agent.spaceId, scope: 'assistant',
-    token_hash: hashSecret(token), name: 'test', created_at: timestamp, last_seen: timestamp,
-  })
+  const { token } = issueAssistant('test')
+  const version = ledgerVersion()
   assert.equal((await app.request('/mcp', { method: 'POST' })).status, 401)
   async function rpc(method: string, params: Record<string, unknown> = {}) {
     const response = await app.request('/mcp', {
@@ -256,7 +232,7 @@ test('MCP HTTP exposes shared tag tools and rejects retired fields before writin
     name: 'record_transaction', arguments: { requestId:'old', note:'旅行', type: 'expense', amountCents: 123, categoryId: 'obsolete' },
   })
   assert.equal(invalid.isError, true)
-  assert.equal(maxSeq(agent.spaceId), 0)
+  assert.equal(ledgerVersion(), version)
   const tag = createTag(agent, { name: '旅行' })
   for (const type of ['income', 'expense']) {
     const saved = await rpc('tools/call', {
@@ -271,4 +247,63 @@ test('MCP HTTP exposes shared tag tools and rejects retired fields before writin
   assert.equal(result.count, 2)
   assert.equal(result.tags[0].netCents, 0)
   assert.ok(!('assetSeries' in result))
+})
+
+test('MCP and owner share the only book, while receipts and approvals remain per assistant', async () => {
+  const app = new Hono()
+  mountAssistants(app)
+  mountApprovals(app)
+  mountMcp(app)
+  const first = issueAssistant('First')
+  const second = issueAssistant('Second')
+  const rpc = async (token: string, name: string, args: Record<string, unknown>) => {
+    const res = await app.request('/mcp', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + token,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    })
+    assert.equal(res.status, 200)
+    const { result } = await res.json() as {
+      result: { content: { text: string }[]; isError?: boolean }
+    }
+    if (result.isError) throw new Error(result.content[0].text)
+    return JSON.parse(result.content[0].text)
+  }
+  const input = { requestId: 'one', type: 'expense', note: 'tea', amountCents: 120 }
+  const { entry } = await rpc(first.token, 'record_transaction', input)
+  assert.equal(entry.bookId, getBook(agent).id)
+  assert.equal((await rpc(first.token, 'record_transaction', input)).replayed, true)
+  const separate = await rpc(second.token, 'record_transaction', input)
+  assert.notEqual(separate.entry.id, entry.id)
+  assert.equal(separate.entry.bookId, entry.bookId)
+  assert.equal(listEntries(agent, {}).length, 2)
+  const proposal = { reason: 'fix typo', changes: [{ action: 'update_entry', id: entry.id, note: 'Tea' }] }
+  const version = ledgerVersion()
+  const { request } = await rpc(first.token, 'propose_changes', proposal)
+  assert.deepEqual(await (await app.request('/v1/assistant/pending')).json(), { count: 1, version })
+  assert.equal(getEntry(agent, entry.id).note, 'tea')
+  await assert.rejects(rpc(second.token, 'get_change_request', { id: request.id }), /not found/)
+  const approve = (id: string) =>
+    app.request('/v1/assistant/requests/' + id + '/decision', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'approve' }),
+    })
+  createEntry(agent, { amountCents: 90 })
+  assert.equal((await approve(request.id)).status, 409)
+  assert.equal(getEntry(agent, entry.id).note, 'tea')
+  const fresh = (await rpc(first.token, 'propose_changes', proposal)).request
+  assert.equal((await approve(fresh.id)).status, 200)
+  assert.equal(getEntry(agent, entry.id).note, 'Tea')
+  assert.equal((await approve(fresh.id)).status, 409)
+  await app.request('/v1/assistant/devices/' + first.deviceId + '/revoke', { method: 'POST' })
+  assert.deepEqual(await (await app.request('/v1/assistant/requests')).json(), { requests: [] })
+  assert.equal((await app.request('/mcp', { method: 'POST', headers: {
+    Authorization: 'Bearer ' + first.token,
+  } })).status, 401)
+  assert.equal((await rpc(second.token, 'get_entry', { id: entry.id })).entry.note, 'Tea')
 })

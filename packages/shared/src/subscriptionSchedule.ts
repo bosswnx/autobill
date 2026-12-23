@@ -1,5 +1,4 @@
-import type { Subscription, SubscriptionCadence } from '@autobill/shared'
-import { shiftMonth } from './time'
+import type { Subscription, SubscriptionCadence } from './index.ts'
 
 export type Recurrence = Pick<Subscription, 'cadence' | 'month' | 'day' | 'hour' | 'minute'> & {
   fromEnd?: boolean
@@ -88,7 +87,9 @@ export function nextPeriod(cadence: SubscriptionCadence, period: string): string
     const [year, month, day] = period.split('-').map(Number)
     return localDayKey(new Date(year, month - 1, day + 7))
   }
-  return shiftMonth(period, 1)
+  const [year, month] = period.split('-').map(Number)
+  const next = new Date(year, month, 1)
+  return periodOf('monthly', next)
 }
 
 export function occurrenceAt(rec: Recurrence, period: string): Date {

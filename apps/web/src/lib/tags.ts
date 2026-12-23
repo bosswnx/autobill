@@ -42,7 +42,7 @@ export function filterEntries(
   for (const entry of entries) {
     const original = originalForReturn(entry, expenses)
     if (needle && !matches(entry) && !(original && matches(original))) continue
-    // Ignore stale references after a sync and count a repeated tag only once per entry.
+    // Ignore stale references after a merge and count a repeated tag only once per entry.
     const tagIds = [...new Set((original ?? entry).tagIds.filter((id) => live.has(id)))]
     if (matchesTagFilter({ tagIds }, filter)) results.push({ ...entry, tagIds })
   }
