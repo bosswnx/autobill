@@ -2,8 +2,23 @@ import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { bodyLimit } from 'hono/body-limit'
-import type { Change, ConnectRequest, ConnectResponse, SyncRequest, SyncResponse } from '@autobill/shared'
-import { isEntityType, MAX_CHANGES_PER_SYNC, MAX_TOKEN_LENGTH, MIN_USER_TOKEN_LENGTH } from '@autobill/shared'
+import type {
+  Entry,
+  Change,
+  ConnectRequest,
+  ConnectResponse,
+  SyncRequest,
+  SyncResponse,
+} from '@autobill/shared'
+import {
+  ReturnError,
+  validateReturnSnapshot,
+  isLinkedReturn,
+  isEntityType,
+  MAX_CHANGES_PER_SYNC,
+  MAX_TOKEN_LENGTH,
+  MIN_USER_TOKEN_LENGTH,
+} from '@autobill/shared'
 import { loadConfig } from './config.ts'
 import { hashSecret, newDeviceToken, newId, safeEqual, spaceKey } from './crypto.ts'
 import {
@@ -16,6 +31,7 @@ import {
   hasCloudData,
   insertChange,
   insertSpace,
+  listEntityRows,
   maxSeq,
   openDb,
   replaceSpace,
@@ -219,6 +235,7 @@ app.post('/v1/sync', async (c) => {
 
   try {
     const response = withTxn((): SyncResponse => {
+      const changedEntries = new Set<string>()
       const acked: { id: string; seq: number }[] = []
       for (const change of incoming) {
         const parsed = parseChange(change)
@@ -230,8 +247,10 @@ app.post('/v1/sync', async (c) => {
         }
         const seq = insertChange(device.space_id, parsed)
         applyEntity(device.space_id, parsed)
+        if (parsed.entity === 'entry') changedEntries.add(parsed.entityId)
         acked.push({ id: parsed.id, seq })
       }
+      if (changedEntries.size) verifyLinkedReturns(device.space_id, changedEntries)
       const after = changesAfter(device.space_id, cursor ?? 0)
       const next = maxSeq(device.space_id)
       touchDevice(device.id, new Date().toISOString())
@@ -239,6 +258,9 @@ app.post('/v1/sync', async (c) => {
     })
     return c.json(response)
   } catch (error) {
+    if (error instanceof ReturnError) {
+      return c.json({ error: 'return_conflict', code: error.code, entryId: error.entryId }, 409)
+    }
     if (error instanceof Error && error.message === 'invalid_change') {
       return c.json({ error: 'invalid_change' }, 400)
     }
@@ -272,6 +294,33 @@ function authDevice(header: string | undefined) {
   if (!token) return undefined
   const device = findDeviceByTokenHash(hashSecret(token))
   return device?.scope === 'web' ? device : undefined
+}
+
+// Concurrent offline clients can each see sufficient remaining credit. Validate
+// after LWW inside the same SQLite transaction as log insertion and ack.
+function verifyLinkedReturns(spaceId: string, changed: Set<string>) {
+  const entries = listEntityRows(spaceId, 'entry').map((row) => JSON.parse(row.payload) as Entry)
+  if (entries.some((entry) => !entry.currency)) {
+    const currencies = new Map(
+      listEntityRows(spaceId, 'book').map((row) => [
+        row.id,
+        (JSON.parse(row.payload) as { currency?: string }).currency,
+      ]),
+    )
+    for (const entry of entries) entry.currency ||= currencies.get(entry.bookId) || 'CNY'
+  }
+  try {
+    validateReturnSnapshot(entries)
+  } catch (error) {
+    if (!(error instanceof ReturnError) || !error.entryId) throw error
+    const failed = entries.find((row) => row.id === error.entryId)
+    if (!failed || !isLinkedReturn(failed)) throw error
+    const linked = entries.find(
+      (row) => !row.deletedAt && changed.has(row.id) && row.originalEntryId === failed.originalEntryId,
+    )
+    const local = linked?.id ?? (changed.has(failed.originalEntryId) ? failed.originalEntryId : failed.id)
+    throw new ReturnError(error.code, local)
+  }
 }
 
 function parseCursor(cursor: string | null | undefined): number | null {

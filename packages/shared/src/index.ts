@@ -1,3 +1,6 @@
+import { inheritReturnTags, type ReturnKind } from './returns.ts'
+export * from './returns.ts'
+
 export type EntryType = 'expense' | 'income' | 'transfer'
 
 export type MoneyKind = 'expense' | 'income'
@@ -63,6 +66,8 @@ export type Entry = Syncable & {
   bookId: string
   type: EntryType
   entryKind?: 'regular' | 'reimbursement'
+  originalEntryId?: string
+  returnKind?: ReturnKind
   amountCents: number
   currency: string
   accountId: string
@@ -279,5 +284,5 @@ export function projectLedger(tags: Tag[], categories: LegacyCategory[], entries
     }
     return { ...entry, tagIds: resolveTagIds([...ids], entry.bookId) }
   })
-  return { tags: [...byId.values()], entries: projected, resolveTagIds }
+  return { tags: [...byId.values()], entries: inheritReturnTags(projected), resolveTagIds }
 }

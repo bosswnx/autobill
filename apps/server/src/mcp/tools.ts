@@ -1,6 +1,8 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { RETURN_KINDS } from '@autobill/shared'
 import { z } from 'zod'
 import { registerCaptureTools } from './capture.ts'
+import { candidateSchema, findReturnCandidates } from './return-candidates.ts'
 import { registerApprovalTools } from './approvals.ts'
 import {
   type Agent,
@@ -27,12 +29,18 @@ const dateRange = {
     .describe('Last local calendar day, inclusive.'),
 }
 
+const basis = z.enum(['purchase', 'cash']).optional()
 const ledgerFilterShape = {
+  originalEntryId: z.string().min(1).optional().describe('Only payments linked to this expense ID.'),
+  returnKind: z.enum(RETURN_KINDS).optional().describe('Only linked returns of the given kind.'),
   entryKind: z
     .enum(['regular', 'reimbursement'])
     .optional()
     .describe('Separate reimbursements from ordinary cash flow.'),
-  query: z.string().optional().describe('Case-insensitive note or remark substring.'),
+  query: z
+    .string()
+    .optional()
+    .describe('Case-insensitive note or remark substring. Includes returns on matched purchases.'),
   tagIds: z.array(z.string().min(1)).optional().describe('Filter by tag ids from list_tags.'),
   match: z.enum(['all', 'any']).optional().describe('Require all tagIds (default) or any of them.'),
   requireTagIds: z
@@ -89,8 +97,9 @@ export function registerTools(server: McpServer, agent: Agent): void {
     {
       title: 'List entries',
       description:
-        'List entries newest first. Income includes returned advances. Use entryKind regular to exclude them. Filter by month, date range, type, shared tags, ' +
-        'or a note substring. Amounts are returned in cents and yuan.',
+        'List actual transactions. Income includes returned funds. Filter by entryKind regular to exclude them. ' +
+        'Expense rows include linked payments and remainingCents. Returned funds include their originalEntry. ' +
+        'Nested records provide context and should not be added to totals.',
       annotations: { readOnlyHint: true },
       inputSchema: z.strictObject({
         month: z
@@ -99,6 +108,9 @@ export function registerTools(server: McpServer, agent: Agent): void {
           .optional()
           .describe('Month key such as 2026-11 (local time).'),
         ...dateRange,
+        basis: basis.describe(
+          'Date filter and order. Default cash uses receipt dates. Purchase groups linked returns with their expense. Returned occurredAt always shows actual transaction time.',
+        ),
         type: z.enum(['expense', 'income']).optional(),
         ...ledgerFilterShape,
         limit: z.number().int().min(1).max(500).optional().describe('Default 100, max 500.'),
@@ -112,7 +124,8 @@ export function registerTools(server: McpServer, agent: Agent): void {
     'get_entry',
     {
       title: 'Get entry',
-      description: 'Read one entry by id, including its tag names.',
+      description:
+        'Read an entry with its tags, original purchase or full list of linked returns and balance.',
       annotations: { readOnlyHint: true },
       inputSchema: { id: z.string().describe('Entry id.') },
     },
@@ -120,18 +133,37 @@ export function registerTools(server: McpServer, agent: Agent): void {
   )
 
   server.registerTool(
+    'find_return_candidates',
+    {
+      title: 'Find the original expense for a payment',
+      description:
+        'Search outstanding purchases before recording a refund, AA receipt or reimbursement. ' +
+        'Use known details only. The returned amount may be smaller than the original expense. ' +
+        'If needsConfirmation is true, ask which candidate the user meant or request more details. ' +
+        'A recommendedOriginalEntryId is offered only for a unique, strongly supported match.',
+      annotations: { readOnlyHint: true, openWorldHint: false },
+      inputSchema: candidateSchema,
+    },
+    async (args) => ok(findReturnCandidates(agent, args)),
+  )
+
+  server.registerTool(
     'ledger_stats',
     {
       title: 'Ledger statistics',
       description:
-        'Expense, income, reimbursement, netExpense (expense minus reimbursement), net (income minus netExpense), count and averages in cents. ' +
+        'Gross expense, ordinary income, all returned funds (reimbursementCents), returnBreakdown by kind, ' +
+        'netExpenseCents (out of pocket) and netCents (income minus net spending). ' +
         'Use from and to for any inclusive date range such as last week. Use period for a month or year. ' +
         'Each matching entry counts once. Tag totals overlap and share fields are percentages. ' +
-        'Untagged entries are separate. Savings and asset series cover the entire ledger. ' +
+        'Untagged entries are separate. Savings and asset series always use the full ledger and actual cash dates. ' +
         'excludedCurrencyCount is the number of unconverted foreign entries in the whole book.',
       annotations: { readOnlyHint: true },
       inputSchema: z.strictObject({
         ...dateRange,
+        basis: basis.describe(
+          'Default purchase attributes linked returns to the expense date. Cash uses actual receipt dates. Legacy unlinked repayments always use their receipt dates.',
+        ),
         mode: z
           .enum(['month', 'year', 'range'])
           .optional()
@@ -169,6 +201,7 @@ export function registerTools(server: McpServer, agent: Agent): void {
         from: args.from,
         to: args.to,
         reimbursementSeries: args.includeSeries === false ? undefined : result.reimbursementSeries,
+        netExpenseSeries: args.includeSeries === false ? undefined : result.netExpenseSeries,
         expenseSeries: args.includeSeries === false ? undefined : result.expenseSeries,
         incomeSeries: args.includeSeries === false ? undefined : result.incomeSeries,
         assetSeries: args.includeSeries === false ? undefined : result.assetSeries,

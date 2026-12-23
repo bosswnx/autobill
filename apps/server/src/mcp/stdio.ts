@@ -35,7 +35,7 @@ if (!token) {
   process.exit(1)
 }
 
-const client = new Client({ name: 'autobill-bridge', version: '0.2.0' })
+const client = new Client({ name: 'autobill-bridge', version: '0.3.0' })
 await client.connect(
   new StreamableHTTPClientTransport(new URL(`${serverUrl}/mcp`), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
@@ -43,7 +43,7 @@ await client.connect(
 )
 
 const server = new Server(
-  { name: 'autobill', version: '0.2.0' },
+  { name: 'autobill', version: '0.3.0' },
   {
     capabilities: { tools: {} },
     instructions: client.getInstructions(),

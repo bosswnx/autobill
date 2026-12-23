@@ -14,7 +14,17 @@ import type {
   Tag,
   TagFilter,
 } from '@autobill/shared'
-import { expandLinkedTags, projectLedger, TAG_COLOR_PALETTE } from '@autobill/shared'
+import {
+  entriesForStats,
+  expandLinkedTags,
+  indexReturns,
+  isLinkedReturn,
+  isReimbursement,
+  projectLedger,
+  returnTotals,
+  TAG_COLOR_PALETTE,
+  validateEntryChange,
+} from '@autobill/shared'
 import { applyEntity, cloudBookId, getEntityRow, insertChange, listEntityRows, withTxn } from '../db.ts'
 import { dateBounds, isoFrom } from './dates.ts'
 export { isoFrom } from './dates.ts'
@@ -39,10 +49,18 @@ export type Agent = {
 
 const DEFAULT_BOOK_NAME = '日常'
 
-export type EntryView = Entry & {
+type EntryDetails = Entry & {
   amountYuan: number
   tagNames: string[]
 }
+
+type ReturnBalance = { returnedCents: number; remainingCents: number }
+
+export type EntryView = EntryDetails &
+  Partial<ReturnBalance> & {
+    returns?: EntryDetails[]
+    originalEntry?: EntryDetails & ReturnBalance
+  }
 
 export type TagView = Tag & { entryCount: number }
 
@@ -105,15 +123,20 @@ export function ensureBook(agent: Agent): Book {
 
 // Read old and new snapshots through the same projection as the Web client.
 // Keep tombstones until after projection so deleted legacy tags stay deleted.
-function ledger(
+export function ledger(
   agent: Agent,
   bookId = getBook(agent)?.id ?? '',
   rows = payloads<LegacyEntry>(agent.spaceId, 'entry'),
 ) {
+  const bookEntries = rows.filter((entry) => entry.bookId === bookId)
+  if (bookEntries.some((entry) => !entry.currency)) {
+    const currency = getBook(agent)?.currency ?? 'CNY'
+    for (const entry of bookEntries) entry.currency ||= currency
+  }
   const { tags, entries, resolveTagIds } = projectLedger(
     payloads<Tag>(agent.spaceId, 'tag').filter((tag) => tag.bookId === bookId),
     payloads<LegacyCategory>(agent.spaceId, 'category').filter((row) => row.bookId === bookId),
-    rows.filter((entry) => entry.bookId === bookId),
+    bookEntries,
   )
   return { bookId, tags: alive(tags), entries: alive(entries), resolveTagIds }
 }
@@ -153,12 +176,31 @@ function tagView(tag: Tag, usage: Map<string, number>): TagView {
   return { ...tag, entryCount: usage.get(tag.id) ?? 0 }
 }
 
-function entryView(entry: Entry, tags: Tag[]): EntryView {
+// Resolve links against the entire book before filtering or paging. Never
+// recursively include a parent inside its own returned payments.
+function entryPresenter(entries: Entry[], tags: Tag[]) {
   const names = new Map(tags.map((tag) => [tag.id, tag.name]))
-  return {
+  const byId = new Map(entries.map((entry) => [entry.id, entry]))
+  const payments = indexReturns(entries)
+  const details = (entry: Entry): EntryDetails => ({
     ...entry,
     amountYuan: entry.amountCents / 100,
     tagNames: entry.tagIds.map((id) => names.get(id) ?? id),
+  })
+  function purchase(entry: Entry) {
+    return { ...details(entry), ...returnTotals(entry, payments.get(entry.id) ?? []) }
+  }
+  return (entry: Entry): EntryView => {
+    if (entry.type === 'expense') {
+      const returns = [...(payments.get(entry.id) ?? [])]
+        .sort((a, b) => Date.parse(a.occurredAt) - Date.parse(b.occurredAt))
+        .map(details)
+      return { ...purchase(entry), returns }
+    }
+    const original = isLinkedReturn(entry) ? byId.get(entry.originalEntryId) : undefined
+    return original?.type === 'expense'
+      ? { ...details(entry), originalEntry: purchase(original) }
+      : details(entry)
   }
 }
 
@@ -222,7 +264,7 @@ export type EntryFilter = LedgerFilter & {
   offset?: number
 }
 
-function validateFilter(filter: TagFilter, tags: Tag[]): void {
+export function validateFilter(filter: TagFilter, tags: Tag[]): void {
   const known = new Set(tags.map((tag) => tag.id))
   const included = [...(filter.tagIds ?? []), ...(filter.requireTagIds ?? [])]
   for (const id of [...included, ...(filter.excludeTagIds ?? [])]) {
@@ -241,24 +283,26 @@ export function listEntries(agent: Agent, filter: EntryFilter): EntryView[] {
   if (filter.month !== undefined && !isValidPeriod('month', filter.month)) throw new Error('invalid month')
   const { start, until } = dateBounds(filter.from, filter.to)
 
-  return entries
+  const present = entryPresenter(entries, tags)
+  const byId = new Map(entries.map((entry) => [entry.id, entry]))
+  return entriesForStats(entries, filter.basis ?? 'cash')
     .filter((entry) => {
       if (filter.month && !inMonth(entry.occurredAt, filter.month)) return false
       if (filter.type && entry.type !== filter.type) return false
-      if (!matchesLedgerFilter(entry, filter)) return false
+      if (!matchesLedgerFilter(entry, filter, byId)) return false
       const at = new Date(entry.occurredAt).getTime()
       return at >= start && at < until
     })
     .sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt))
     .slice(offset, offset + limit)
-    .map((entry) => entryView(entry, tags))
+    .map((entry) => present(byId.get(entry.id)!))
 }
 
 export function getEntry(agent: Agent, id: string): EntryView {
   const { tags, entries } = ledger(agent)
   const entry = entries.find((row) => row.id === id)
   if (!entry) throw new Error(`entry not found: ${id}`)
-  return entryView(entry, tags)
+  return entryPresenter(entries, tags)(entry)
 }
 
 function getTag(tags: Tag[], id: string): Tag {
@@ -300,6 +344,7 @@ export function stats(agent: Agent, mode: StatsMode, period: string, filter: Led
   )
   return {
     ...result,
+    basis: filter.basis ?? 'purchase',
     mode,
     period,
     currency: book.currency,
@@ -480,6 +525,8 @@ export function deleteTag(agent: Agent, id: string) {
 export type EntryInput = {
   type?: EntryType
   entryKind?: Entry['entryKind']
+  returnKind?: Entry['returnKind']
+  originalEntryId?: string
   amountCents?: number
   amountYuan?: number | string
   currency?: string
@@ -505,11 +552,31 @@ function entryKind(type: EntryType, kind: Entry['entryKind']) {
   return kind ?? 'regular'
 }
 
+function checkedEntry(entries: Entry[], next: Entry, input: EntryInput, current?: Entry): Entry {
+  if (isReimbursement(next) && !isLinkedReturn(next)) {
+    // Old standalone reimbursements stay readable and editable. New links
+    // must be complete, even for a human-approved change to an older entry.
+    if (!current || !isReimbursement(current) || isLinkedReturn(current)) {
+      throw new Error('Supply both originalEntryId and returnKind for a return.')
+    }
+  }
+  validateEntryChange(entries, next)
+  if (!isLinkedReturn(next)) return next
+  if (input.tagIds !== undefined || input.tagNames !== undefined) {
+    throw new Error('Returns inherit the original expense tags. Change tags on the original expense.')
+  }
+  const original = entries.find((entry) => entry.id === next.originalEntryId)
+  if (!original) throw new Error('Original expense not found.')
+  // Archived tags may still be attached to a purchase. Preserve its exact
+  // selection without applying any newer tag links or capture suggestions.
+  return { ...next, tagIds: original.tagIds, accountId: original.accountId }
+}
+
 export function createEntry(agent: Agent, input: EntryInput): EntryView {
   const book = ensureBook(agent)
   const type = entryType(input.type)
   const amountCents = amountCentsFrom(input, 'amount')
-  const { tags } = tagSnapshot(agent, book.id)
+  const { tags, entries } = input.originalEntryId ? ledger(agent, book.id) : tagSnapshot(agent, book.id)
   const tagIds = resolveTags(tags, input)
   const now = nowIso()
   const entry: Entry = {
@@ -517,6 +584,8 @@ export function createEntry(agent: Agent, input: EntryInput): EntryView {
     bookId: book.id,
     type,
     entryKind: entryKind(type, input.entryKind),
+    originalEntryId: input.originalEntryId,
+    returnKind: input.returnKind,
     amountCents,
     currency: bookCurrency(book, input.currency),
     accountId: '',
@@ -530,7 +599,8 @@ export function createEntry(agent: Agent, input: EntryInput): EntryView {
     updatedAt: now,
     deletedAt: null,
   }
-  return entryView(write(agent, 'entry', entry, book.id), tags)
+  const saved = write(agent, 'entry', checkedEntry(entries, entry, input), book.id)
+  return entryPresenter([...entries, saved], tags)(saved)
 }
 
 export function updateEntry(agent: Agent, id: string, patch: EntryInput): EntryView {
@@ -547,6 +617,8 @@ export function updateEntry(agent: Agent, id: string, patch: EntryInput): EntryV
     ...current,
     type,
     entryKind: entryKind(type, patch.entryKind ?? (type === current.type ? current.entryKind : 'regular')),
+    originalEntryId: patch.originalEntryId ?? current.originalEntryId,
+    returnKind: patch.returnKind ?? current.returnKind,
     amountCents:
       patch.amountCents === undefined && patch.amountYuan === undefined
         ? current.amountCents
@@ -557,14 +629,18 @@ export function updateEntry(agent: Agent, id: string, patch: EntryInput): EntryV
     remark: patch.remark === undefined ? (current.remark ?? '') : patch.remark.trim(),
     occurredAt: patch.occurredAt === undefined ? current.occurredAt : isoFrom(patch.occurredAt),
   }
-  return entryView(write(agent, 'entry', next, book.id), tags)
+  write(agent, 'entry', checkedEntry(entries, next, patch, current), book.id)
+  return getEntry(agent, id)
 }
 
 export function deleteEntry(agent: Agent, id: string): { deletedEntryId: string } {
   const book = ensureBook(agent)
-  const current = ledger(agent, book.id).entries.find((entry) => entry.id === id)
+  const { entries } = ledger(agent, book.id)
+  const current = entries.find((entry) => entry.id === id)
   if (!current) throw new Error(`entry not found: ${id}`)
-  const deleted = write(agent, 'entry', { ...current, deletedAt: nowIso() }, book.id)
+  const next = { ...current, deletedAt: nowIso() }
+  validateEntryChange(entries, next)
+  const deleted = write(agent, 'entry', next, book.id)
   return { deletedEntryId: deleted.id }
 }
 

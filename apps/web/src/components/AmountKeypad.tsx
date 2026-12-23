@@ -20,8 +20,8 @@ type Props = {
   onChange: (next: AmountExpr) => void
   currency: string
   originalCurrency?: string
-  bookCurrency: string
-  onCurrencyChange: (currency: string) => void
+  bookCurrency?: string
+  onCurrencyChange?: (currency: string) => void
 }
 
 const KEY =
@@ -62,26 +62,31 @@ export function AmountKeypad({
 
   return (
     <div ref={pad}>
-      {originalCurrency && !sameCurrency(originalCurrency, bookCurrency) && (
-        <label className="mb-3 flex cursor-pointer items-start gap-2.5 rounded-md bg-field px-3 py-2">
-          <input
-            type="checkbox"
-            checked={sameCurrency(currency, bookCurrency)}
-            onChange={(event) => onCurrencyChange(event.target.checked ? bookCurrency : originalCurrency)}
-            className="mt-0.5 size-4 shrink-0 cursor-pointer accent-accent"
-            aria-label={t.entry.correctCurrency(bookCurrency)}
-            aria-describedby="currency-hint"
-          />
-          <span className="flex min-w-0 flex-col gap-0.5 [overflow-wrap:anywhere]">
-            <span className="text-sm font-medium">{t.entry.correctCurrency(bookCurrency)}</span>
-            <span id="currency-hint" className="text-xs text-muted">
-              {t.entry.currencyHint(originalCurrency)}
+      {onCurrencyChange &&
+        bookCurrency &&
+        originalCurrency &&
+        !sameCurrency(originalCurrency, bookCurrency) && (
+          <label className="mb-3 flex cursor-pointer items-start gap-2.5 rounded-md bg-field px-3 py-2">
+            <input
+              type="checkbox"
+              checked={sameCurrency(currency, bookCurrency)}
+              onChange={(event) => onCurrencyChange(event.target.checked ? bookCurrency : originalCurrency)}
+              className="mt-0.5 size-4 shrink-0 cursor-pointer accent-accent"
+              aria-label={t.entry.correctCurrency(bookCurrency)}
+              aria-describedby="currency-hint"
+            />
+            <span className="flex min-w-0 flex-col gap-0.5 [overflow-wrap:anywhere]">
+              <span className="text-sm font-medium">{t.entry.correctCurrency(bookCurrency)}</span>
+              <span id="currency-hint" className="text-xs text-muted">
+                {t.entry.currencyHint(originalCurrency)}
+              </span>
             </span>
-          </span>
-        </label>
-      )}
+          </label>
+        )}
       <div className="flex items-baseline gap-1 border-b border-line pb-2">
-        <span className="max-w-1/3 text-2xl text-faint [overflow-wrap:anywhere]">{currencyLabel(currency)}</span>
+        <span className="max-w-1/3 text-2xl text-faint [overflow-wrap:anywhere]">
+          {currencyLabel(currency)}
+        </span>
         <div
           aria-live="polite"
           className={`min-w-0 [overflow-wrap:anywhere] ${shown.length > 12 ? 'text-2xl' : 'text-4xl'} font-semibold tracking-tight ${shown ? 'text-ink' : 'text-faint'}`}

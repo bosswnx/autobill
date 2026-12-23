@@ -1,9 +1,11 @@
+import { ReturnError } from '@autobill/shared'
 import { useState } from 'react'
 import { useI18n } from '../i18n'
 import { Overlay } from './Overlay'
 
 type Props = {
   busy: boolean
+  disableSave?: boolean
   error: string
   onSave: () => Promise<boolean | undefined>
   onClose: () => void
@@ -12,16 +14,25 @@ type Props = {
   deleteHint: string
 }
 
-export function EditorActions({ busy, error, onSave, onClose, onDelete, deleteTitle, deleteHint }: Props) {
+export function EditorActions({
+  busy,
+  disableSave,
+  error,
+  onSave,
+  onClose,
+  onDelete,
+  deleteTitle,
+  deleteHint,
+}: Props) {
   const { t } = useI18n()
   const [confirm, setConfirm] = useState(false)
   const [pending, setPending] = useState(false)
-  const [failed, setFailed] = useState(false)
+  const [failed, setFailed] = useState('')
 
   async function run(remove = false) {
     if (busy || pending) return
     setPending(true)
-    setFailed(false)
+    setFailed('')
     try {
       if (remove && onDelete) await onDelete()
       else if (!(await onSave())) {
@@ -29,10 +40,10 @@ export function EditorActions({ busy, error, onSave, onClose, onDelete, deleteTi
         return
       }
       onClose()
-    } catch {
+    } catch (err) {
       setConfirm(false)
       setPending(false)
-      setFailed(true)
+      setFailed(err instanceof ReturnError ? t.returns.errors[err.code] : t.common.failed)
     }
   }
   const disabled = busy || pending
@@ -40,7 +51,7 @@ export function EditorActions({ busy, error, onSave, onClose, onDelete, deleteTi
     <div className="border-t border-line px-5 py-3 pb-[max(0.75rem,var(--sab))]">
       {(failed || error) && (
         <p role="alert" className="mb-2 text-sm text-expense">
-          {failed ? t.common.failed : error}
+          {error || failed}
         </p>
       )}
       <div className="flex flex-wrap items-center gap-2">
@@ -64,7 +75,7 @@ export function EditorActions({ busy, error, onSave, onClose, onDelete, deleteTi
         </button>
         <button
           type="button"
-          disabled={disabled}
+          disabled={disabled || disableSave}
           onClick={() => void run()}
           className="rounded-md bg-accent px-4 py-2 text-sm text-accent-ink hover:brightness-95 disabled:opacity-40"
         >

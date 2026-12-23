@@ -8,7 +8,7 @@ import type {
   Subscription,
   Tag,
 } from '@autobill/shared'
-import { incomingWins } from '@autobill/shared'
+import { incomingWins, MAX_CHANGES_PER_SYNC } from '@autobill/shared'
 import { db } from '../db/database'
 import { deviceId, nid } from '../lib/id'
 import { nowIso } from '../lib/time'
@@ -58,7 +58,43 @@ export async function applyChange(change: Change): Promise<void> {
 
 export async function unsyncedChanges(): Promise<Change[]> {
   const rows = await db.changes.filter((change) => change.seq == null).toArray()
-  return rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+  return rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.rev - b.rev)
+}
+
+// A corrected offline return must reach the server alongside the rejected
+// version. Keep one expense and its returns together across page boundaries.
+export function syncBatch(changes: Change[]): Change[] {
+  if (changes.length <= MAX_CHANGES_PER_SYNC) return changes
+  const groups = new Map<string, Change[]>()
+  for (const change of changes) {
+    const key =
+      change.entity === 'entry'
+        ? 'entry:' + ((change.payload as LegacyEntry).originalEntryId || change.entityId)
+        : 'change:' + change.id
+    const group = groups.get(key) ?? []
+    group.push(change)
+    groups.set(key, group)
+  }
+  const batch: Change[] = []
+  for (const group of groups.values()) {
+    if (batch.length + group.length > MAX_CHANGES_PER_SYNC) {
+      if (batch.length) break
+      // A single unusually long history can span several batches. Include
+      // the winning revision of each changed entry when they fit together.
+      const latest = new Map<string, Change>()
+      for (const change of group) {
+        const current = latest.get(change.entityId)
+        if (!current || incomingWins(change.payload as LegacyEntry, current.payload as LegacyEntry)) {
+          latest.set(change.entityId, change)
+        }
+      }
+      if (latest.size > MAX_CHANGES_PER_SYNC) return group.slice(0, MAX_CHANGES_PER_SYNC)
+      const earlier = group.filter((change) => latest.get(change.entityId) !== change)
+      return [...earlier.slice(0, MAX_CHANGES_PER_SYNC - latest.size), ...latest.values()]
+    }
+    batch.push(...group)
+  }
+  return batch
 }
 
 export async function clearLedger(): Promise<void> {

@@ -2,15 +2,22 @@ import type {
   Book,
   Change,
   Entry,
+  ReturnKind,
   Subscription,
   SubscriptionCadence,
   SubscriptionTime,
   Syncable,
   Tag,
 } from '@autobill/shared'
-import { TAG_COLOR_PALETTE } from '@autobill/shared'
+import {
+  isLinkedReturn,
+  isReimbursement,
+  ReturnError,
+  TAG_COLOR_PALETTE,
+  validateEntryChange,
+} from '@autobill/shared'
 import { db } from './database'
-import { readEntry, readLedger, tagBookId } from './projection'
+import { pendingDeletedExpense, readEntryContext, readLedger, tagBookId } from './projection'
 import { deviceId, nid } from '../lib/id'
 import { summarizeEntries } from '../lib/stats'
 import { migrateSmartViews } from '../lib/tags'
@@ -114,7 +121,7 @@ export function createTag(
   linkedTagIds: string[] = [],
 ): Promise<Tag> {
   return mutate(async () => {
-    const { tags, resolveTagIds } = await readLedger(bookId, [])
+    const { tags, resolveTagIds } = await readLedger(bookId, { tagsOnly: true })
     const label = name.trim()
     if (!label) throw new Error('tag name is required')
     const existing = tags.filter((tag) => tag.name.toLowerCase() === label.toLowerCase())
@@ -140,7 +147,7 @@ export function updateTag(
   return mutate(async () => {
     const bookId = await tagBookId(id)
     if (!bookId) return
-    const { tags, resolveTagIds } = await readLedger(bookId, [])
+    const { tags, resolveTagIds } = await readLedger(bookId, { tagsOnly: true })
     const current = tags.find((tag) => tag.id === id)
     if (!current) return
     const name = patch.name?.trim() ?? current.name
@@ -208,6 +215,28 @@ async function replaceTag(sourceId: string, targetId?: string): Promise<void> {
 }
 
 export type EntryDraft = Omit<Entry, keyof Syncable> & { id?: string }
+export type LinkedReturnDraft = Pick<Entry, 'amountCents' | 'note' | 'remark' | 'occurredAt'> & {
+  returnKind: ReturnKind
+}
+
+// Validate against the transaction's snapshot, never the currently visible
+// month or a previously opened form. The lock covers both the row and log.
+function saveEntry(entries: Entry[], next: Entry): Promise<Entry> {
+  validateEntryChange(entries, next)
+  return save('entry', next)
+}
+
+function checkRegularDraft(draft: EntryDraft, current?: Entry) {
+  // Standalone reimbursements remain editable, but new returns need a source.
+  if (
+    draft.originalEntryId !== undefined ||
+    draft.returnKind !== undefined ||
+    (current && isLinkedReturn(current)) ||
+    (draft.entryKind === 'reimbursement' && (draft.type !== 'income' || !current || !isReimbursement(current)))
+  ) {
+    throw new ReturnError('invalid_link')
+  }
+}
 
 export function createEntry(draft: EntryDraft): Promise<Entry> {
   return mutate(async () => {
@@ -216,8 +245,10 @@ export function createEntry(draft: EntryDraft): Promise<Entry> {
       const existing = await db.entries.get(draft.id)
       if (existing) return existing
     }
-    const { resolveTagIds } = await readLedger(draft.bookId, [])
-    return save('entry', {
+    checkRegularDraft(draft)
+    const { resolveTagIds } = await readLedger(draft.bookId, { tagsOnly: true })
+    // A fresh regular entry cannot have linked returns yet.
+    return saveEntry([], {
       ...draft,
       ...initial(draft.id),
       tagIds: resolveTagIds(draft.tagIds),
@@ -227,17 +258,101 @@ export function createEntry(draft: EntryDraft): Promise<Entry> {
 
 export function updateEntry(id: string, draft: Omit<EntryDraft, 'bookId' | 'id'>): Promise<void> {
   return mutate(async () => {
-    const row = await db.entries.get(id)
-    if (!row || row.deletedAt) return
-    const { entries, resolveTagIds } = await readLedger(row.bookId, [row])
-    await save('entry', revise(entries[0], { ...draft, tagIds: resolveTagIds(draft.tagIds) }))
+    const context = await readEntryContext(id)
+    if (!context) return
+    const { entry, entries, resolveTagIds } = context
+    const next = revise(entry, { ...draft, tagIds: resolveTagIds(draft.tagIds) })
+    checkRegularDraft(next, entry)
+    await saveEntry(entries, next)
   })
 }
 
 export function deleteEntry(id: string): Promise<void> {
   return mutate(async () => {
-    const current = await readEntry(id)
-    if (current) await save('entry', revise(current, { deletedAt: nowIso() }))
+    const context = await readEntryContext(id)
+    if (context) await saveEntry(context.entries, revise(context.entry, { deletedAt: nowIso() }))
+  })
+}
+
+export function restoreDeletedExpense(id: string): Promise<void> {
+  return mutate(async () => {
+    const pending = await pendingDeletedExpense(id)
+    if (!pending) throw new ReturnError('missing_original')
+    const { cloud, local } = pending
+    const { entries } = await readLedger(cloud.bookId)
+    // A compensating change keeps the rejected deletion and its history
+    // intact. Restore the confirmed amount, date, currency and tags.
+    const current = {
+      ...cloud,
+      rev: Math.max(local.rev, cloud.rev),
+      updatedAt: local.updatedAt > cloud.updatedAt ? local.updatedAt : cloud.updatedAt,
+    }
+    await saveEntry(entries, revise(current, { deletedAt: null }))
+  })
+}
+
+function returnFields(draft: LinkedReturnDraft) {
+  return {
+    returnKind: draft.returnKind,
+    amountCents: draft.amountCents,
+    note: draft.note.trim(),
+    remark: draft.remark?.trim() ?? '',
+    occurredAt: draft.occurredAt,
+  }
+}
+
+export function createLinkedReturn(originalEntryId: string, draft: LinkedReturnDraft): Promise<Entry> {
+  return mutate(async () => {
+    const context = await readEntryContext(originalEntryId)
+    if (!context) throw new ReturnError('missing_original')
+    const { entries, entry: original } = context
+    return saveEntry(entries, {
+      ...initial(),
+      ...returnFields(draft),
+      originalEntryId,
+      bookId: original.bookId,
+      currency: original.currency,
+      accountId: original.accountId,
+      toAccountId: null,
+      type: 'income',
+      entryKind: 'reimbursement',
+      tagIds: original.tagIds,
+    })
+  })
+}
+
+export function updateLinkedReturn(id: string, draft: LinkedReturnDraft): Promise<void> {
+  return mutate(async () => {
+    const context = await readEntryContext(id)
+    if (!context || !isLinkedReturn(context.entry)) throw new ReturnError('invalid_link')
+    // Keep the original id, currency and inherited tags. These fields cannot
+    // be replaced by stale values from the editor.
+    await saveEntry(context.entries, revise(context.entry, returnFields(draft)))
+  })
+}
+
+export function linkExistingReturn(
+  id: string,
+  originalEntryId: string,
+  draft: LinkedReturnDraft,
+): Promise<void> {
+  return mutate(async () => {
+    const context = await readEntryContext(id)
+    if (
+      !context ||
+      !isReimbursement(context.entry) ||
+      context.entry.originalEntryId !== undefined ||
+      context.entry.returnKind !== undefined
+    ) {
+      throw new ReturnError('invalid_link', id)
+    }
+    const { entries, entry } = context
+    const original = entries.find((row) => row.id === originalEntryId)
+    if (original?.type !== 'expense') throw new ReturnError('missing_original', id)
+    // Preserve the old receipt's identity and currency. Validation rejects a
+    // mismatched currency instead of silently treating it as a conversion.
+    const next = revise(entry, { ...returnFields(draft), originalEntryId, tagIds: original.tagIds })
+    await saveEntry(entries, next)
   })
 }
 
@@ -304,7 +419,7 @@ function timesFallback(current: Subscription): SubscriptionDraft['times'] {
 
 export function createSubscription(draft: SubscriptionDraft): Promise<Subscription> {
   return mutate(async () => {
-    const { resolveTagIds } = await readLedger(draft.bookId, [])
+    const { resolveTagIds } = await readLedger(draft.bookId, { tagsOnly: true })
     const meta = initial()
     return save('subscription', {
       ...draft,
@@ -323,7 +438,7 @@ export function updateSubscription(
   return mutate(async () => {
     const current = await db.subscriptions.get(id)
     if (!current || current.deletedAt) return
-    const { resolveTagIds } = await readLedger(current.bookId, [])
+    const { resolveTagIds } = await readLedger(current.bookId, { tagsOnly: true })
     const times = patch.times ?? current.times
     const recurrence = clampTimes(times?.length ? times : timesFallback(current), current.cadence)
     await save(

@@ -3,10 +3,12 @@ import { getMessages } from '../i18n'
 
 export class SyncApiError extends Error {
   code: string
+  entryId?: string
 
-  constructor(code: string, message: string) {
+  constructor(code: string, message: string, entryId?: string) {
     super(message)
     this.code = code
+    this.entryId = entryId
   }
 }
 
@@ -17,6 +19,7 @@ const ERROR_CODES: Record<string, keyof ReturnType<typeof getMessages>['sync']['
   rate_limited: 'rateLimited',
   payload_too_large: 'payloadTooLarge',
   invalid_change: 'invalidChange',
+  return_conflict: 'returnConflict',
   network: 'network',
   failed: 'failed',
 }
@@ -54,14 +57,17 @@ export function normalizeServerUrl(input: string): string {
   return `https://${url}`
 }
 
-async function readErrorCode(response: Response): Promise<string> {
+async function readError(response: Response): Promise<SyncApiError> {
+  let code = `http_${response.status}`
+  let entryId: string | undefined
   try {
-    const body = (await response.json()) as { error?: string }
-    if (body.error) return body.error
+    const body = (await response.json()) as { error?: string; entryId?: string }
+    if (typeof body.error === 'string' && body.error) code = body.error
+    if (code === 'return_conflict' && typeof body.entryId === 'string') entryId = body.entryId
   } catch {
     /* ignore */
   }
-  return `http_${response.status}`
+  return new SyncApiError(code, describeSyncError(code), entryId)
 }
 
 async function post<T>(
@@ -85,10 +91,7 @@ async function post<T>(
   } catch {
     throw new SyncApiError('network', 'network')
   }
-  if (!response.ok) {
-    const code = await readErrorCode(response)
-    throw new SyncApiError(code, describeSyncError(new SyncApiError(code, code)))
-  }
+  if (!response.ok) throw await readError(response)
   return (await response.json()) as T
 }
 

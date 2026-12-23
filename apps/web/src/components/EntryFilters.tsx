@@ -26,7 +26,8 @@ export type FilterProps = {
 
 const labels = {
   zh: {
-    search: '搜索详细信息或备注',
+    search: '搜索详情或备注',
+    searchHint: '返还也会匹配原单的详细信息和备注。',
     filter: '筛选',
     all: '同时包含',
     any: '包含任一',
@@ -45,6 +46,7 @@ const labels = {
   },
   en: {
     search: 'Search entries',
+    searchHint: 'Returns also match the details and notes on the original purchase.',
     filter: 'Filters',
     all: 'Match all',
     any: 'Match any',
@@ -208,6 +210,7 @@ export function EntryFilters({
         </button>
       </div>
 
+      {query.trim() && <p className="text-xs text-muted">{text.searchHint}</p>}
       {views.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">
           <span className="mr-1 text-xs text-muted">{text.views}</span>

@@ -17,6 +17,7 @@ export type SyncMeta = {
   cursor: string | null
   lastSyncedAt: string | null
   lastError: string | null
+  conflictEntryId?: string | null
 }
 
 export class AutoBillDB extends Dexie {

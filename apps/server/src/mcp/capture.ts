@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
-import { expandLinkedTags, type Tag } from '@autobill/shared'
+import { expandLinkedTags, RETURN_KINDS, type Tag } from '@autobill/shared'
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { z } from 'zod'
 import { getDb, withTxn } from '../db.ts'
+import { dateBounds } from './dates.ts'
 import {
   amountCentsFrom,
   createEntry,
@@ -14,6 +15,7 @@ import {
   listTags,
   updateEntry,
   type Agent,
+  type EntryView,
 } from './store.ts'
 
 const direction = z.enum(['expense', 'income'])
@@ -27,7 +29,7 @@ const tagFields = {
   entryKind: z
     .enum(['regular', 'reimbursement'])
     .optional()
-    .describe('Use reimbursement only for money received back against a prior outlay. Requires income.'),
+    .describe('Use regular for new captures. For refunds, AA and reimbursements use record_return.'),
   tagIds: z.array(z.string().trim().min(1)).max(20).optional().describe('Active tag ids from list_tags.'),
   tagNames: z
     .array(z.string().trim().min(1).max(80))
@@ -70,8 +72,20 @@ const transactionSchema = z.strictObject({
     .describe('ISO 8601 with offset, or YYYY-MM-DD HH:mm in ledger_info timeZone. Omit for now.'),
   remark,
 })
+const returnSchema = z.strictObject({
+  requestId: transactionSchema.shape.requestId,
+  originalEntryId: z.string().trim().min(1).max(256).describe('ID of the confirmed original expense.'),
+  returnKind: z.enum(RETURN_KINDS).describe('Merchant refund, AA cost sharing, or expense reimbursement.'),
+  ...amountFields,
+  currency: transactionSchema.shape.currency,
+  occurredAt: transactionSchema.shape.occurredAt.describe(
+    'When the money actually arrived. Defaults to now. A date alone uses local midnight or the purchase time on the same day.',
+  ),
+  note: tagFields.note.optional(),
+  remark,
+})
 const correctionSchema = z.strictObject({
-  requestId: requestId.describe('The original requestId returned by record_transaction.'),
+  requestId: requestId.describe('The original requestId from record_transaction or record_return.'),
   ...amountFields,
   note: tagFields.note.optional(),
   remark,
@@ -234,8 +248,10 @@ type Receipt = {
 }
 type ReceiptRow = { request_id: string; payload: string; entry_id: string }
 
-function recordTransaction(agent: Agent, input: TransactionInput) {
-  const { requestId, type, note, entryKind = 'regular', remark = '' } = input
+// Both tools share a receipt namespace and correction window. A retry must be
+// resolved before rechecking the balance, even after a purchase was fully refunded.
+function recordTransaction(agent: Agent, input: TransactionInput | z.infer<typeof returnSchema>) {
+  const { requestId, remark = '' } = input
   const amountCents = amountCentsFrom(input, 'amount')
   // Omitted time stays absent in the fingerprint. A retry need not happen
   // within the same second as the original message.
@@ -245,20 +261,38 @@ function recordTransaction(agent: Agent, input: TransactionInput) {
     if (input.currency && input.currency.toUpperCase() !== currency.toUpperCase()) {
       throw new Error('currency does not match the book. Ask for the amount in ' + currency)
     }
-    const original = fingerprint({
-      type,
-      entryKind,
-      amountCents,
-      currency,
-      note,
-      remark,
-      occurredAt,
-      tagNames: distinctSorted(input.tagNames?.map((name) => name.toLowerCase())),
-      tagIds: distinctSorted(input.tagIds),
-      autoTag: input.autoTag ?? true,
-      allowNewTags: input.allowNewTags ?? true,
-      applyLinkedTags: input.applyLinkedTags ?? true,
-    })
+    const returned = 'originalEntryId' in input
+    const dateOnly =
+      returned && input.occurredAt && /^\d{4}-\d{2}-\d{2}$/.test(input.occurredAt)
+        ? input.occurredAt
+        : undefined
+    const original = fingerprint(
+      returned
+        ? {
+            originalEntryId: input.originalEntryId,
+            returnKind: input.returnKind,
+            amountCents,
+            currency,
+            note: input.note,
+            remark,
+            occurredAt: dateOnly ?? occurredAt,
+          }
+        : {
+            // Preserve the serialized shape of receipts from earlier releases.
+            type: input.type,
+            entryKind: input.entryKind ?? 'regular',
+            amountCents,
+            currency,
+            note: input.note,
+            remark,
+            occurredAt,
+            tagNames: distinctSorted(input.tagNames?.map((name) => name.toLowerCase())),
+            tagIds: distinctSorted(input.tagIds),
+            autoTag: input.autoTag ?? true,
+            allowNewTags: input.allowNewTags ?? true,
+            applyLinkedTags: input.applyLinkedTags ?? true,
+          },
+    )
     const key = [agent.spaceId, agent.deviceKey, requestId]
     const receipt = getDb()
       .prepare(
@@ -272,28 +306,53 @@ function recordTransaction(agent: Agent, input: TransactionInput) {
       // Return the current entry, including user edits. A deleted entry must
       // never be recreated by a transport retry.
       const entry = entryForReceipt(agent, receipt.entry_id)
-      return { entry, requestId, replayed: true, createdTagNames: [] }
+      return { entry, requestId, replayed: true, createdTagNames: [], dateOnly }
     }
-    const { tagIds, newTagNames } = suggestTags(agent, input)
-    for (const name of newTagNames) tagIds.push(createTag(agent, { name }).id)
-    const entry = createEntry(agent, {
-      type,
-      entryKind,
-      amountCents,
-      currency,
-      note,
-      remark,
-      occurredAt,
-      tagIds,
-      applyLinkedTags: false,
-    })
+    let entry: EntryView
+    let createdTagNames: string[] = []
+    const common = { amountCents, currency, remark, occurredAt }
+    if (returned) {
+      if (dateOnly) {
+        const { start, until } = dateBounds(dateOnly, dateOnly)
+        const expense = getEntry(agent, input.originalEntryId)
+        const at = Date.parse(expense.occurredAt)
+        if (at >= start && at < until) common.occurredAt = expense.occurredAt
+      }
+      if (common.occurredAt && Date.parse(common.occurredAt) > Date.now()) {
+        throw new Error('Only record money already received. Check occurredAt.')
+      }
+      entry = createEntry(agent, {
+        ...common,
+        type: 'income',
+        entryKind: 'reimbursement',
+        originalEntryId: input.originalEntryId,
+        returnKind: input.returnKind,
+        // The Web UI supplies a localized fallback from returnKind. Avoid
+        // persisting a stale label if the user later corrects that kind.
+        note: input.note,
+      })
+    } else {
+      if (input.entryKind === 'reimbursement') {
+        throw new Error('Find the original expense with find_return_candidates, then use record_return.')
+      }
+      const { tagIds, newTagNames } = suggestTags(agent, input)
+      createdTagNames = newTagNames
+      for (const name of newTagNames) tagIds.push(createTag(agent, { name }).id)
+      entry = createEntry(agent, {
+        ...common,
+        type: input.type,
+        note: input.note,
+        tagIds,
+        applyLinkedTags: false,
+      })
+    }
     const payload: Receipt = { original, issuer: agent.credentialKey, updatedAt: entry.updatedAt }
     getDb()
       .prepare(
         'INSERT INTO mcp_receipts (space_id, device_id, request_id, payload, entry_id) VALUES (?, ?, ?, ?, ?)',
       )
       .run(...key, JSON.stringify(payload), entry.id)
-    return { entry, requestId, replayed: false, createdTagNames: newTagNames }
+    return { entry, requestId, replayed: false, createdTagNames, dateOnly }
   })
 }
 
@@ -353,7 +412,9 @@ function entryForReceipt(agent: Agent, id: string) {
     return getEntry(agent, id)
   } catch (error) {
     if (error instanceof Error && error.message.startsWith('entry not found')) {
-      throw new Error('The original entry was deleted or is no longer available. Do not retry with another requestId.')
+      throw new Error(
+        'The original entry was deleted or is no longer available. Do not retry with another requestId.',
+      )
     }
     throw error
   }
@@ -384,8 +445,27 @@ export function registerCaptureTools(server: McpServer, agent: Agent): void {
     {
       title: 'Record a transaction with tags',
       description:
-        'Preferred for a user reporting a real expense or income. Parse a single amount and activity. Ask about ambiguous amounts, currency, or direction before calling. Reuse existing tags and create suitable new ones atomically. For exact tags set autoTag and applyLinkedTags to false. Return entry.tagNames and the saved amount. A replay is not another purchase.',
+        'Record a real expense or ordinary income. For money returned on an expense use record_return. Ask about ambiguous amounts, currency or direction. Reuse existing tags and create suitable new ones atomically. For exact tags set autoTag and applyLinkedTags to false. A replay is not another purchase.',
       inputSchema: transactionSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (input) => result(recordTransaction(agent, input)),
+  )
+
+  server.registerTool(
+    'record_return',
+    {
+      title: 'Record money received against an expense',
+      description:
+        'Only after the refund, AA payment or reimbursement arrived. Use an explicit original expense ID ' +
+        'confirmed by the user or recommended by find_return_candidates. If in doubt ask before saving. ' +
+        'Inherits purchase tags. Use one unique requestId per payment and reuse it for retries.',
+      inputSchema: returnSchema,
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -401,7 +481,7 @@ export function registerCaptureTools(server: McpServer, agent: Agent): void {
     {
       title: 'Correct the most recent capture',
       description:
-        'Only when the user explicitly corrects the last record_transaction by this credential. One correction within 10 minutes, before any other edits. Change only amount, note or remark. For older entries, further edits or other fields, use propose_changes.',
+        'Only when the user explicitly corrects the latest record_transaction or record_return by this credential. One correction within 10 minutes, before any other edits. Change only amount, note or remark. For older entries, further edits or other fields, use propose_changes.',
       inputSchema: correctionSchema,
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     },

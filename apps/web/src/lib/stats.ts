@@ -1,7 +1,15 @@
-import { isReimbursement, type Entry, type Tag, type TagFilter } from '@autobill/shared'
+import {
+  entriesForStats,
+  isLinkedReturn,
+  isReimbursement,
+  type Entry,
+  type StatsBasis,
+  type Tag,
+  type TagFilter,
+} from '@autobill/shared'
 import { getLocale } from '../i18n'
 import { sameCurrency } from './money'
-import { filterEntries } from './tags'
+import { filterEntries, indexExpenses } from './tags'
 import { dayKey, daysInMonth, elapsedMonthsInYear, monthKey } from './time'
 
 export type StatsMode = 'month' | 'year'
@@ -32,6 +40,7 @@ function statsKind(entry: Entry) {
 
 export function summarizeEntries(entries: Entry[], currency = 'CNY') {
   const totals = { expense: 0, income: 0, reimbursement: 0 }
+  const returnBreakdown = { refund: 0, aa: 0, reimbursement: 0, unlinked: 0 }
   let excludedCurrencyCount = 0
   for (const entry of entries) {
     if (!sameCurrency(entry.currency, currency)) {
@@ -40,11 +49,15 @@ export function summarizeEntries(entries: Entry[], currency = 'CNY') {
     }
     const kind = statsKind(entry)
     if (kind !== 'transfer') totals[kind] += entry.amountCents
+    if (kind === 'reimbursement') {
+      returnBreakdown[isLinkedReturn(entry) ? entry.returnKind : 'unlinked'] += entry.amountCents
+    }
   }
   // A repayment can arrive in a later period than the original outlay.
   const netExpense = totals.expense - totals.reimbursement
   return {
     ...totals,
+    returnBreakdown,
     netExpense,
     net: totals.income - netExpense,
     count: entries.length - excludedCurrencyCount,
@@ -76,11 +89,13 @@ export function buildPeriodStats(
     query = '',
     now = new Date(),
     currency = 'CNY',
+    basis = 'purchase',
   }: {
     filter?: TagFilter
     query?: string
     now?: Date
     currency?: string
+    basis?: StatsBasis
   } = {},
 ) {
   const monthly = mode === 'month'
@@ -98,14 +113,14 @@ export function buildPeriodStats(
   // Track whole-book assets independently, without re-sorting the history on each keystroke.
   let running = openingBalanceCents
   const changes = new Map<string, number>()
-  const inPeriod: Entry[] = []
+  const receipts: Entry[] = []
   for (const entry of entries) {
+    if (entry.deletedAt || !sameCurrency(entry.currency, currency)) continue
     const time = Date.parse(entry.occurredAt)
     if (time < start) {
-      if (sameCurrency(entry.currency, currency)) running += signedAmount(entry)
+      running += signedAmount(entry)
     } else if (time < end) {
-      inPeriod.push(entry)
-      if (!sameCurrency(entry.currency, currency)) continue
+      if (isReimbursement(entry)) receipts.push(entry)
       const key = bucketKey(entry)
       changes.set(key, (changes.get(key) ?? 0) + signedAmount(entry))
     }
@@ -115,8 +130,19 @@ export function buildPeriodStats(
     return { ...bucket, cents: running }
   })
 
-  const matches = filterEntries(inPeriod, tags, filter, query)
+  // Attribute linked returns before selecting a period, including returns received
+  // after the end of the month or year being viewed. Never move actual cash above.
+  const inPeriod = entriesForStats(entries, basis).filter((entry) => {
+    const time = Date.parse(entry.occurredAt)
+    return !entry.deletedAt && entry.type !== 'transfer' && time >= start && time < end
+  })
+  const expenses = indexExpenses(entries)
+  const matches = filterEntries(inPeriod, tags, filter, query, expenses)
   const totals = summarizeEntries(matches, currency)
+  const receivedInPeriod =
+    basis === 'purchase'
+      ? filterEntries(receipts, tags, filter, query, expenses).reduce((sum, row) => sum + row.amountCents, 0)
+      : totals.reimbursement
   const periodEntries = totals.excludedCurrencyCount
     ? matches.filter((entry) => sameCurrency(entry.currency, currency))
     : matches
@@ -133,25 +159,34 @@ export function buildPeriodStats(
   }
   const series = (kind: keyof typeof byKind) =>
     buckets.map((bucket) => ({ ...bucket, cents: byKind[kind].get(bucket.key) ?? 0 }))
+  const netExpenseSeries = buckets.map((bucket) => ({
+    ...bucket,
+    cents: (byKind.expense.get(bucket.key) ?? 0) - (byKind.reimbursement.get(bucket.key) ?? 0),
+  }))
 
   return {
     ...totals,
+    basis,
+    receivedInPeriod,
     avgExpense: divisor ? Math.round(totals.expense / divisor) : 0,
+    avgNetExpense: divisor ? Math.round(totals.netExpense / divisor) : 0,
     avgIncome: divisor ? Math.round(totals.income / divisor) : 0,
     expenseSeries: series('expense'),
     incomeSeries: series('income'),
     reimbursementSeries: series('reimbursement'),
+    netExpenseSeries,
     assetSeries,
     expenseTagSlice: buildTagSlice(periodEntries, tags, 'expense', filter),
     incomeTagSlice: buildTagSlice(periodEntries, tags, 'income', filter),
     reimbursementTagSlice: buildTagSlice(periodEntries, tags, 'reimbursement', filter),
+    netExpenseTagSlice: buildTagSlice(periodEntries, tags, 'netExpense', filter),
   }
 }
 
 function buildTagSlice(
   periodEntries: Entry[],
   tags: Tag[],
-  kind: 'expense' | 'income' | 'reimbursement',
+  kind: 'expense' | 'income' | 'reimbursement' | 'netExpense',
   filter: TagFilter,
 ): TagSlice {
   const required = new Set(filter.requireTagIds)
@@ -162,25 +197,33 @@ function buildTagSlice(
 
   const tagMap = new Map(tags.map((tag) => [tag.id, tag]))
   const amounts = new Map<string, TagAmount>()
+  const countedPurchases = new Set<string>()
   let total = 0
   let remainderCents = 0
   let remainderCount = 0
   for (const entry of periodEntries) {
-    if (statsKind(entry) !== kind) continue
-    total += entry.amountCents
+    const flow = statsKind(entry)
+    if (kind === 'netExpense' ? flow !== 'expense' && flow !== 'reimbursement' : flow !== kind) continue
+    const cents = kind === 'netExpense' && flow === 'reimbursement' ? -entry.amountCents : entry.amountCents
+    // Linked returns have the same tags as their purchase. They reduce the
+    // amount without turning a single purchase into several purchases.
+    const key = isLinkedReturn(entry) ? entry.originalEntryId : entry.id
+    const count = kind === 'netExpense' && countedPurchases.has(key) ? 0 : 1
+    if (kind === 'netExpense') countedPurchases.add(key)
+    total += cents
     let hasOther = false
     for (const id of entry.tagIds) {
       const tag = tagMap.get(id)
       if (!tag || required.has(id)) continue
       hasOther = true
       const amount = amounts.get(id) ?? { tag, cents: 0, count: 0 }
-      amount.cents += entry.amountCents
-      amount.count++
+      amount.cents += cents
+      amount.count += count
       amounts.set(id, amount)
     }
     if (!hasOther) {
-      remainderCents += entry.amountCents
-      remainderCount++
+      remainderCents += cents
+      remainderCount += count
     }
   }
   const items = [...amounts.values()].sort(

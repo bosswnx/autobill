@@ -1,11 +1,18 @@
-import type { ConnectResponse, MergeChoice } from '@autobill/shared'
-import { MAX_CHANGES_PER_SYNC } from '@autobill/shared'
+import type { ConnectResponse, MergeChoice, SyncResponse } from '@autobill/shared'
 import { db, type SyncMeta } from '../db/database'
 import { fireDueSubscriptions } from '../db/fireSubscriptions'
 import { deviceId } from '../lib/id'
 import { nowIso } from '../lib/time'
 import { connect as apiConnect, replaceRemote, SyncApiError, syncPullPush } from './api'
-import { applyChange, clearLedger, clearSeqs, rebindLocalToBook, stripSeq, unsyncedChanges } from './apply'
+import {
+  applyChange,
+  clearLedger,
+  clearSeqs,
+  rebindLocalToBook,
+  stripSeq,
+  syncBatch,
+  unsyncedChanges,
+} from './apply'
 import { clearSession, getSession, saveSession } from './session'
 
 type Listener = () => void
@@ -15,9 +22,10 @@ const listeners = new Set<Listener>()
 export type SyncUi = {
   syncing: boolean
   lastError: string | null
+  conflictEntryId: string | null
 }
 
-let ui: SyncUi = { syncing: false, lastError: null }
+let ui: SyncUi = { syncing: false, lastError: null, conflictEntryId: null }
 let started = false
 let running = false
 let queued = false
@@ -65,6 +73,7 @@ export async function finishConnect(
     cursor: null,
     lastSyncedAt: null,
     lastError: null,
+    conflictEntryId: null,
   }
 
   // A pending sync timer must not upload the local book while the user
@@ -89,7 +98,7 @@ export async function finishConnect(
 
 export async function disconnect(): Promise<void> {
   await clearSession()
-  setUi({ lastError: null })
+  setUi({ lastError: null, conflictEntryId: null })
 }
 
 export function requestSync(): void {
@@ -107,15 +116,32 @@ export async function runSync(): Promise<void> {
     return
   }
   running = true
-  setUi({ syncing: true })
+  setUi({ syncing: true, lastError: session.lastError, conflictEntryId: session.conflictEntryId ?? null })
+  let conflict: SyncApiError | undefined
   try {
     const allOutgoing = await unsyncedChanges()
-    const outgoing = allOutgoing.slice(0, MAX_CHANGES_PER_SYNC)
-    const response = await syncPullPush(session.serverUrl, session.deviceToken, {
+    const outgoing = syncBatch(allOutgoing)
+    const request = {
       cursor: session.cursor,
       deviceId: deviceId(),
       changes: outgoing.map(stripSeq),
-    })
+    }
+    let response: SyncResponse
+    try {
+      response = await syncPullPush(session.serverUrl, session.deviceToken, request)
+    } catch (error) {
+      if (!(error instanceof SyncApiError) || error.code !== 'return_conflict' || !outgoing.length) {
+        throw error
+      }
+      // The rejected upload was atomic. Pull the other device's edits so the
+      // user can resolve the conflict without acknowledging any rejected row.
+      conflict = error
+      response = await syncPullPush(session.serverUrl, session.deviceToken, { ...request, changes: [] })
+    }
+    const status = {
+      lastError: conflict?.code ?? null,
+      conflictEntryId: conflict?.entryId ?? null,
+    }
 
     const installed = await db.transaction('rw', db.tables, async () => {
       // Discard a late response after a local wipe, logout or account switch.
@@ -123,32 +149,39 @@ export async function runSync(): Promise<void> {
       for (const change of response.changes) {
         await applyChange(change)
       }
-      for (const item of response.acked ?? []) {
-        const current = await db.changes.get(item.id)
-        if (current) await db.changes.put({ ...current, seq: item.seq })
+      if (!conflict) {
+        for (const item of response.acked ?? []) {
+          const current = await db.changes.get(item.id)
+          if (current) await db.changes.put({ ...current, seq: item.seq })
+        }
       }
       await saveSession({
         cursor: response.cursor,
-        lastSyncedAt: nowIso(),
-        lastError: null,
+        ...(conflict ? {} : { lastSyncedAt: nowIso() }),
+        ...status,
       })
       return true
     })
     if (!installed) return
-    setUi({ lastError: null })
+    setUi(status)
+    if (conflict) return
     if (allOutgoing.length > outgoing.length) queued = true
     void fireDueSubscriptions()
   } catch (error) {
     const code = error instanceof SyncApiError ? error.code : 'failed'
+    const status = {
+      lastError: code,
+      conflictEntryId: code === 'unauthorized' ? null : (conflict?.entryId ?? session.conflictEntryId ?? null),
+    }
     const active = await db
       .transaction('rw', db.meta, async () => {
         if ((await getSession())?.deviceToken !== session.deviceToken) return false
         if (code === 'unauthorized') await clearSession()
-        else await saveSession({ lastError: code })
+        else await saveSession(status)
         return true
       })
       .catch(() => true)
-    if (active) setUi({ lastError: code })
+    if (active) setUi(status)
   } finally {
     running = false
     setUi({ syncing: false })
@@ -172,7 +205,7 @@ async function installFromCloud(session: SyncMeta, replaceLocal: boolean): Promi
     }
     await saveSession({ ...session, cursor: response.cursor, lastSyncedAt: nowIso() })
   })
-  setUi({ lastError: null })
+  setUi({ lastError: null, conflictEntryId: null })
 }
 
 export function initSync(): void {

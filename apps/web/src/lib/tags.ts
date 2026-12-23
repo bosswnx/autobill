@@ -1,4 +1,11 @@
-import { matchesTagFilter, type Entry, type Tag, type TagFilter } from '@autobill/shared'
+import {
+  isLinkedReturn,
+  linkedOriginal,
+  matchesTagFilter,
+  type Entry,
+  type Tag,
+  type TagFilter,
+} from '@autobill/shared'
 
 export function hasFilters(filter: TagFilter, query: string): boolean {
   return Boolean(
@@ -10,15 +17,33 @@ export function hasFilters(filter: TagFilter, query: string): boolean {
   )
 }
 
-export function filterEntries(entries: Entry[], tags: Tag[], filter: TagFilter, query: string): Entry[] {
+export function indexExpenses(entries: Entry[]) {
+  return new Map(
+    entries.filter((entry) => entry.type === 'expense' && !entry.deletedAt).map((entry) => [entry.id, entry]),
+  )
+}
+
+export function originalForReturn(entry: Entry, expenses: Map<string, Entry>) {
+  return isLinkedReturn(entry) ? linkedOriginal(entry, expenses) : undefined
+}
+
+export function filterEntries(
+  entries: Entry[],
+  tags: Tag[],
+  filter: TagFilter,
+  query: string,
+  expenses: Map<string, Entry> = indexExpenses(entries),
+): Entry[] {
   const live = new Set(tags.map((tag) => tag.id))
   const needle = query.trim().toLowerCase()
   const results: Entry[] = []
+  const matches = (item: Entry) =>
+    item.note.toLowerCase().includes(needle) || item.remark?.toLowerCase().includes(needle)
   for (const entry of entries) {
-    if (needle && !entry.note.toLowerCase().includes(needle) && !entry.remark?.toLowerCase().includes(needle))
-      continue
+    const original = originalForReturn(entry, expenses)
+    if (needle && !matches(entry) && !(original && matches(original))) continue
     // Ignore stale references after a sync and count a repeated tag only once per entry.
-    const tagIds = [...new Set(entry.tagIds.filter((id) => live.has(id)))]
+    const tagIds = [...new Set((original ?? entry).tagIds.filter((id) => live.has(id)))]
     if (matchesTagFilter({ tagIds }, filter)) results.push({ ...entry, tagIds })
   }
   return results

@@ -180,7 +180,9 @@ export function registerApprovalTools(server: McpServer, agent: Agent) {
       description:
         'Submit one ordered batch of 1–20 explicit changes for human review in the Web app. ' +
         'Use IDs from the current ledger, integer cents and exact tag lists. ' +
-        'A reimbursement requires income. Subscription days start at 1, or 0 for Sunday in weekly schedules. ' +
+        'Linked returns require type income, entryKind reimbursement, originalEntryId and returnKind. ' +
+        'They inherit original expense tags. Delete or reassign returns before deleting a linked expense. ' +
+        'Subscription days start at 1, or 0 for Sunday in weekly schedules. ' +
         'Nothing is applied until the user approves the entire batch. Expiry is 24 hours. ' +
         'If the ledger changes, refresh the data and submit a new proposal.',
       inputSchema: proposal,

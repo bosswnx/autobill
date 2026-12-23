@@ -1,4 +1,14 @@
-import { isReimbursement, type Entry, type Tag } from '@autobill/shared'
+import {
+  indexReturns,
+  isLinkedReturn,
+  isReimbursement,
+  returnTotals,
+  type Entry,
+  type Tag,
+} from '@autobill/shared'
+import { ChevronRight } from 'lucide-react'
+import { useMemo } from 'react'
+import { ReturnBreakdown } from '../components/ReturnBreakdown'
 import { EntryFilters, type FilterProps } from '../components/EntryFilters'
 import { MonthPager } from '../components/MonthPager'
 import { TagChip } from '../components/TagChip'
@@ -6,7 +16,7 @@ import { useI18n } from '../i18n'
 import { entryTitle } from '../lib/entryTitle'
 import { formatYuan } from '../lib/money'
 import { summarizeEntries } from '../lib/stats'
-import { filterEntries, hasFilters, sortByUsage } from '../lib/tags'
+import { filterEntries, hasFilters, indexExpenses, originalForReturn, sortByUsage } from '../lib/tags'
 import { displayTags } from '../lib/tagSuggestions'
 import { dayKey, formatClock, formatDayHeading } from '../lib/time'
 
@@ -16,8 +26,26 @@ type Props = FilterProps & {
   month: string
   onMonthChange: (month: string) => void
   entries: Entry[]
+  allEntries: Entry[]
   savings: number
   onOpenEntry: (id: string) => void
+}
+
+const labels = {
+  zh: {
+    cashIn: '返还到账',
+    cashHint: '结余按实际收付计算。原单的实际支出已扣除关联返还。',
+    legacyHint: '未关联回款按到账日计入结余和存款。',
+    missing: '原单暂不可用',
+    unlinked: '未关联回款',
+  },
+  en: {
+    cashIn: 'Returns received',
+    cashHint: 'Balance follows cash dates. Each purchase shows its cost after returns.',
+    legacyHint: 'Unlinked repayments increase your balance and savings on receipt.',
+    missing: 'Original purchase unavailable',
+    unlinked: 'Unlinked repayment',
+  },
 }
 
 export function LedgerScreen({
@@ -26,6 +54,7 @@ export function LedgerScreen({
   month,
   onMonthChange,
   entries,
+  allEntries,
   savings,
   onOpenEntry,
   ...filters
@@ -36,12 +65,17 @@ export function LedgerScreen({
   const tagMap = new Map(tags.map((tag) => [tag.id, tag]))
   const activeTagIds = [...(filter.tagIds ?? []), ...(filter.requireTagIds ?? [])]
   const filtered = hasFilters(filter, query)
-  const visible = filterEntries(entries, tags, filter, query)
+  const text = labels[locale]
+  const expenses = useMemo(() => indexExpenses(allEntries), [allEntries])
+  const returns = useMemo(() => indexReturns(allEntries), [allEntries])
+  const visible = filterEntries(entries, tags, filter, query, expenses)
   const groups = groupByDay(visible).map((group) => ({
     ...group,
     totals: summarizeEntries(group.entries, currency),
   }))
   const stats = summarizeEntries(visible, currency)
+  const onlyUnlinked = stats.reimbursement === stats.returnBreakdown.unlinked
+  const hasAdjustedPurchases = visible.some((entry) => returns.has(entry.id))
 
   return (
     <div className="flex flex-col gap-8">
@@ -54,25 +88,11 @@ export function LedgerScreen({
         </div>
         <div aria-live="polite" className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
           <Stat
-            label={t.ledger.expense}
+            label={hasAdjustedPurchases ? t.returns.paid : t.ledger.expense}
             value={formatYuan(stats.expense, { sign: 'never' })}
             tone="expense"
           />
           <Stat label={t.ledger.income} value={formatYuan(stats.income, { sign: 'never' })} tone="income" />
-          {stats.reimbursement > 0 && (
-            <>
-              <Stat
-                label={t.stats.netExpense}
-                value={formatYuan(stats.netExpense)}
-                tone={stats.netExpense < 0 ? 'income' : 'expense'}
-              />
-              <Stat
-                label={t.stats.reimbursement}
-                value={formatYuan(stats.reimbursement)}
-                tone="reimbursement"
-              />
-            </>
-          )}
           <Stat
             label={t.ledger.net}
             value={formatYuan(stats.net, { sign: stats.net < 0 ? 'auto' : 'never' })}
@@ -93,6 +113,25 @@ export function LedgerScreen({
             <Stat label={t.ledger.savings} value={formatYuan(savings)} />
           )}
         </div>
+        {(stats.reimbursement > 0 || hasAdjustedPurchases) && (
+          <div className="flex flex-col gap-1.5 border-t border-line pt-3">
+            {stats.reimbursement > 0 && (
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                <Stat
+                  label={onlyUnlinked ? text.unlinked : text.cashIn}
+                  value={formatYuan(stats.reimbursement)}
+                  tone="reimbursement"
+                />
+                {Object.values(stats.returnBreakdown).filter((amount) => amount > 0).length > 1 && (
+                  <ReturnBreakdown amounts={stats.returnBreakdown} />
+                )}
+              </div>
+            )}
+            <p className="text-xs leading-relaxed text-muted">
+              {onlyUnlinked && !hasAdjustedPurchases ? text.legacyHint : text.cashHint}
+            </p>
+          </div>
+        )}
         {stats.excludedCurrencyCount > 0 && (
           <p className="text-xs leading-relaxed text-muted">
             {t.ledger.excludedCurrency(stats.excludedCurrencyCount, currency)}
@@ -129,7 +168,12 @@ export function LedgerScreen({
                         entry={entry}
                         tags={entryTags}
                         activeTagIds={activeTagIds}
-                        onClick={() => onOpenEntry(entry.id)}
+                        original={originalForReturn(entry, expenses)}
+                        repayment={returnTotals(
+                          entry,
+                          returns.get(entry.id)?.filter((row) => originalForReturn(row, expenses)) ?? [],
+                        )}
+                        onOpenEntry={onOpenEntry}
                       />
                     )
                   })}
@@ -167,61 +211,112 @@ function EntryRow({
   entry,
   tags,
   activeTagIds,
-  onClick,
+  original,
+  repayment,
+  onOpenEntry,
 }: {
   entry: Entry
   tags: Tag[]
   activeTagIds: string[]
-  onClick: () => void
+  original?: Entry
+  repayment: ReturnType<typeof returnTotals>
+  onOpenEntry: (id: string) => void
 }) {
-  const { t } = useI18n()
+  const { t, locale } = useI18n()
+  const text = labels[locale]
+  const linked = isLinkedReturn(entry)
   const reimbursement = isReimbursement(entry)
-  const fallback = tags[0]?.name ?? (reimbursement ? t.entry.reimbursement : null)
-  const title = entryTitle(entry.note, entry.type, fallback)
-  const showMarker = reimbursement && title !== t.entry.reimbursement
+  const kind = linked ? t.returns.kinds[entry.returnKind] : text.unlinked
+  const title = entryTitle(entry.note, entry.type, reimbursement ? kind : tags[0]?.name)
+  const showMarker = reimbursement && title !== kind
   const amount = entry.type === 'expense' ? -entry.amountCents : entry.amountCents
   const amountClass = reimbursement
     ? 'text-reimbursement'
     : { expense: 'text-expense', income: 'text-income', transfer: 'text-ink' }[entry.type]
+  const currency = entry.currency
+  const { returnedCents, remainingCents } = repayment
 
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="flex w-full items-start justify-between gap-3 rounded-lg border border-line-strong bg-page px-3.5 py-3 text-left transition-colors duration-150 hover:bg-hover"
-    >
-      <div className="min-w-0">
-        <div className="flex items-center gap-2">
-          <span className="flex min-w-0 items-baseline gap-1.5">
-            <span className="min-w-0 truncate text-base md:text-sm">{title}</span>
-            {entry.remark ? (
-              <span className="max-w-[50%] shrink-0 truncate text-xs text-muted opacity-80">
-                {entry.remark}
-              </span>
-            ) : null}
+    <div className="rounded-lg border border-line-strong bg-page">
+      <button
+        type="button"
+        onClick={() => onOpenEntry(entry.id)}
+        className="flex w-full flex-col gap-1.5 rounded-lg px-3.5 py-3 text-left transition-colors duration-150 hover:bg-hover"
+      >
+        <span className="flex w-full items-start justify-between gap-3">
+          <span className="flex min-w-0 items-center gap-2">
+            <span className="flex min-w-0 items-baseline gap-1.5">
+              <span className="min-w-0 truncate text-base md:text-sm">{title}</span>
+              {entry.remark && (
+                <span className="hidden max-w-[50%] shrink-0 truncate text-xs text-muted min-[460px]:inline">
+                  {entry.remark}
+                </span>
+              )}
+            </span>
+            <span className="shrink-0 text-xs text-faint">{formatClock(entry.occurredAt)}</span>
           </span>
-          <span className="shrink-0 text-xs text-faint">{formatClock(entry.occurredAt)}</span>
-        </div>
+          <span
+            className={`max-w-[55%] shrink-0 text-right text-sm font-medium tabular-nums [overflow-wrap:anywhere] ${amountClass}`}
+          >
+            {returnedCents > 0 && (
+              <span className="mr-1 text-xs font-normal text-muted">{t.returns.cost}</span>
+            )}
+            {formatYuan(returnedCents > 0 ? remainingCents : amount, {
+              currency,
+              sign: entry.type === 'transfer' ? 'never' : entry.type === 'income' ? 'always' : 'auto',
+            })}
+          </span>
+        </span>
+        {entry.remark && (
+          <span className="line-clamp-2 text-xs text-muted min-[460px]:hidden [overflow-wrap:anywhere]">
+            {entry.remark}
+          </span>
+        )}
         {(showMarker || tags.length > 0) && (
-          <div className="mt-1.5 flex flex-wrap gap-1 [overflow-wrap:anywhere]">
+          <span className="flex flex-wrap gap-1 [overflow-wrap:anywhere]">
             {showMarker && (
               <span className="rounded bg-reimbursement/10 px-1.5 py-px text-xs font-medium text-reimbursement">
-                {t.entry.reimbursement}
+                {kind}
               </span>
             )}
             {tags.map((tag) => (
               <TagChip key={tag.id} tag={tag} active={activeTagIds.includes(tag.id)} size="sm" />
             ))}
-          </div>
+          </span>
         )}
-      </div>
-      <div className={`shrink-0 text-sm font-medium tabular-nums ${amountClass}`}>
-        {formatYuan(amount, {
-          currency: entry.currency,
-          sign: entry.type === 'transfer' ? 'never' : entry.type === 'income' ? 'always' : 'auto',
-        })}
-      </div>
-    </button>
+        {returnedCents > 0 && (
+          <span className="flex w-full flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-xs tabular-nums">
+            <span className="text-reimbursement">
+              {remainingCents === 0 ? t.returns.full : t.returns.received}{' '}
+              {formatYuan(returnedCents, { currency })}
+            </span>
+            <span className="text-muted">
+              {t.returns.paid}{' '}
+              <span className="font-medium text-ink">{formatYuan(entry.amountCents, { currency })}</span>
+            </span>
+          </span>
+        )}
+      </button>
+      {original ? (
+        <button
+          type="button"
+          className="flex min-h-9 w-full items-center gap-2 rounded-b-lg border-t border-line px-3.5 py-2 text-left text-xs text-muted hover:bg-hover hover:text-ink"
+          onClick={() => onOpenEntry(original.id)}
+        >
+          <span className="shrink-0">{t.returns.original}</span>
+          <span className="min-w-0 flex-1 truncate">
+            {dayKey(original.occurredAt)} · {entryTitle(original.note, original.type, tags[0]?.name)}
+            {original.remark && ` · ${original.remark}`}
+          </span>
+          <span className="shrink-0 tabular-nums">
+            {formatYuan(original.amountCents, { currency: original.currency })}
+          </span>
+          <ChevronRight size={14} className="shrink-0" />
+        </button>
+      ) : linked ? (
+        <p className="px-3.5 pb-2 text-xs text-muted">{text.missing}</p>
+      ) : null}
+    </div>
   )
 }
 

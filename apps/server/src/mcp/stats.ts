@@ -1,5 +1,14 @@
 import { calendarDay, dateBounds } from './dates.ts'
-import { isReimbursement, matchesTagFilter, type Entry, type Tag, type TagFilter } from '@autobill/shared'
+import {
+  entriesForStats,
+  isLinkedReturn,
+  isReimbursement,
+  matchesTagFilter,
+  type Entry,
+  type StatsBasis,
+  type Tag,
+  type TagFilter,
+} from '@autobill/shared'
 
 /** Mirrors apps/web/src/lib/stats.ts, without locale-dependent labels. */
 
@@ -8,14 +17,21 @@ export type StatsMode = 'month' | 'year' | 'range'
 export type LedgerFilter = TagFilter & {
   query?: string
   entryKind?: Entry['entryKind']
+  originalEntryId?: string
+  returnKind?: Entry['returnKind']
+  basis?: StatsBasis
   includeSeries?: boolean
 }
 
-export function matchesLedgerFilter(entry: Entry, filter: LedgerFilter): boolean {
+export function matchesLedgerFilter(entry: Entry, filter: LedgerFilter, byId?: Map<string, Entry>): boolean {
   if (filter.entryKind && filter.entryKind !== (entry.entryKind ?? 'regular')) return false
+  if (filter.originalEntryId && filter.originalEntryId !== entry.originalEntryId) return false
+  if (filter.returnKind && filter.returnKind !== entry.returnKind) return false
   const needle = filter.query?.trim().toLowerCase()
-  if (needle && ![entry.note, entry.remark].some((text) => text?.toLowerCase().includes(needle))) {
-    return false
+  if (needle) {
+    const purchase = isLinkedReturn(entry) ? byId?.get(entry.originalEntryId) : undefined
+    const fields = [entry.note, entry.remark, purchase?.note, purchase?.remark]
+    if (!fields.some((text) => text?.toLowerCase().includes(needle))) return false
   }
   return matchesTagFilter(entry, filter)
 }
@@ -33,6 +49,14 @@ type Totals = {
   reimbursementCents: number
   netExpenseCents: number
   netCents: number
+  returnBreakdown?: ReturnBreakdown
+}
+
+type ReturnBreakdown = {
+  refundCents: number
+  aaCents: number
+  reimbursementCents: number
+  unlinkedCents: number
 }
 
 type TagTotals = Totals & {
@@ -43,11 +67,14 @@ type TagTotals = Totals & {
 }
 
 export type PeriodStats = Totals & {
+  returnBreakdown: ReturnBreakdown
   avgExpenseCents: number
+  avgNetExpenseCents: number
   avgIncomeCents: number
   expenseSeries: SeriesPoint[]
   incomeSeries: SeriesPoint[]
   reimbursementSeries: SeriesPoint[]
+  netExpenseSeries: SeriesPoint[]
   assetSeries: SeriesPoint[]
   tags: TagTotals[]
   untagged: Totals
@@ -64,14 +91,18 @@ export function buildPeriodStats(
 ): PeriodStats {
   const [from, to] = period.split('..')
   const bounds = mode === 'range' ? dateBounds(from, to) : undefined
-  const periodEntries = entries.filter(
+  // Attribute returns before period selection. A payment received next month
+  // can reduce this month's purchase cost without changing this month's cash.
+  const attributed = entriesForStats(entries, filter.basis ?? 'purchase')
+  const originals = filter.query?.trim() ? new Map(entries.map((entry) => [entry.id, entry])) : undefined
+  const periodEntries = attributed.filter(
     (entry) =>
       !entry.deletedAt &&
       entry.type !== 'transfer' &&
       (bounds
         ? Date.parse(entry.occurredAt) >= bounds.start && Date.parse(entry.occurredAt) < bounds.until
         : inPeriod(entry, mode, period)) &&
-      matchesLedgerFilter(entry, filter),
+      matchesLedgerFilter(entry, filter, originals),
   )
   const total = emptyTotals()
   const untagged = emptyTotals()
@@ -152,7 +183,9 @@ export function buildPeriodStats(
 
   return {
     ...total,
+    returnBreakdown: total.returnBreakdown ?? emptyBreakdown(),
     avgExpenseCents: divisor ? Math.round(total.expenseCents / divisor) : 0,
+    avgNetExpenseCents: divisor ? Math.round(total.netExpenseCents / divisor) : 0,
     avgIncomeCents: divisor ? Math.round(total.incomeCents / divisor) : 0,
     expenseSeries: buckets.map((item) => ({
       key: item.key,
@@ -169,6 +202,11 @@ export function buildPeriodStats(
       label: item.label,
       cents: reimbursementByKey.get(item.key) ?? 0,
     })),
+    netExpenseSeries: buckets.map((item) => ({
+      key: item.key,
+      label: item.label,
+      cents: (expenseByKey.get(item.key) ?? 0) - (reimbursementByKey.get(item.key) ?? 0),
+    })),
     assetSeries,
     tags: breakdown,
     untagged,
@@ -179,11 +217,19 @@ function emptyTotals(): Totals {
   return { count: 0, expenseCents: 0, incomeCents: 0, reimbursementCents: 0, netExpenseCents: 0, netCents: 0 }
 }
 
+function emptyBreakdown(): ReturnBreakdown {
+  return { refundCents: 0, aaCents: 0, reimbursementCents: 0, unlinkedCents: 0 }
+}
+
 function add(totals: Totals, entry: Entry): void {
   totals.count++
   if (entry.type === 'expense') totals.expenseCents += entry.amountCents
-  if (isReimbursement(entry)) totals.reimbursementCents += entry.amountCents
-  else if (entry.type === 'income') totals.incomeCents += entry.amountCents
+  if (isReimbursement(entry)) {
+    totals.reimbursementCents += entry.amountCents
+    const breakdown = (totals.returnBreakdown ??= emptyBreakdown())
+    if (isLinkedReturn(entry)) breakdown[`${entry.returnKind}Cents`] += entry.amountCents
+    else breakdown.unlinkedCents += entry.amountCents
+  } else if (entry.type === 'income') totals.incomeCents += entry.amountCents
   totals.netExpenseCents = totals.expenseCents - totals.reimbursementCents
   totals.netCents = totals.incomeCents - totals.netExpenseCents
 }

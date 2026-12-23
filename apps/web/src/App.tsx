@@ -1,6 +1,6 @@
-import type { TagFilter } from '@autobill/shared'
+import { isLinkedReturn, type Entry, type TagFilter } from '@autobill/shared'
 import { ChartColumn, Layers, List, Plus, Settings } from 'lucide-react'
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { seedIfNeeded } from './db/seed'
 import { fireDueSubscriptions } from './db/fireSubscriptions'
@@ -10,23 +10,27 @@ import { usePendingReviews } from './sync/assistant'
 import { isConnected } from './sync/session'
 import {
   useBook,
-  useEntries,
-  useEntry,
+  useBookSnapshot,
   useSavings,
   useTagRedirects,
   useTagUsage,
   useTags,
 } from './hooks/useLedger'
+import { ReturnConflict } from './components/ReturnConflict'
 import { BrandMark } from './components/BrandMark'
 import { redirectFilter } from './lib/tags'
-import { monthKey } from './lib/time'
+import { inMonth, monthKey } from './lib/time'
 import { useI18n } from './i18n'
+import { ExpenseDetails } from './screens/ExpenseDetails'
+import { ReturnSheet } from './screens/ReturnSheet'
 import { EntrySheet } from './screens/EntrySheet'
 import { LedgerScreen } from './screens/LedgerScreen'
 import { LoginScreen } from './screens/LoginScreen'
 import { ManageScreen } from './screens/ManageScreen'
 import { SettingsScreen } from './screens/SettingsScreen'
 import { StatsScreen } from './screens/StatsScreen'
+
+const EMPTY_ENTRIES: Entry[] = []
 
 type Screen = 'ledger' | 'tags' | 'stats' | 'settings'
 type Boot = 'loading' | 'login' | 'app' | 'failed'
@@ -81,19 +85,37 @@ export default function App() {
   const pending = usePendingReviews(boot === 'app')
   const book = useBook()
   const tags = useTags(book?.id)
-  const entries = useEntries(book?.id, month)
-  const usage = useTagUsage(book?.id)
-  const savings = useSavings(book)
+  const snapshot = useBookSnapshot(book?.id)
+  const allEntries = snapshot?.report ?? EMPTY_ENTRIES
+  const localEntries = snapshot?.entries ?? allEntries
+  const entries = useMemo(
+    () =>
+      allEntries
+        .filter((row) => inMonth(row.occurredAt, month))
+        .sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt)),
+    [allEntries, month],
+  )
+  function openEntry(id: string) {
+    if (localEntries !== allEntries && !localEntries.some((row) => row.id === id)) {
+      // A disputed offline deletion may still be visible in the confirmed report.
+      document.getElementById('return-conflict')?.focus()
+      return
+    }
+    setEditor({ entryId: id })
+  }
+  const usage = useTagUsage(allEntries)
+  const savings = useSavings(book, allEntries)
 
   const redirects = useTagRedirects(book?.id)
   const overview = {
+    allEntries,
     month,
     onMonthChange: setMonth,
     tags,
     usage,
     savings,
     redirects,
-    filter: redirectFilter(filter, redirects),
+    filter: useMemo(() => redirectFilter(filter, redirects), [filter, redirects]),
     onFilterChange: setFilter,
     query,
     onQueryChange: setQuery,
@@ -195,6 +217,7 @@ export default function App() {
 
       <div className="flex min-h-svh flex-col desktop:ml-[var(--sidebar-width)]">
         <main className="mx-auto w-full max-w-[var(--content-max)] flex-1 px-5 pb-[calc(6rem+var(--sab))] pt-[calc(2.5rem+var(--sat))] desktop:px-16 desktop:pb-16 desktop:pt-[calc(3rem+var(--sat))]">
+          <ReturnConflict entries={localEntries} onOpen={(id) => setEditor({ entryId: id })} />
           <div key={screen} className="anim-page">
             {screen === 'ledger' && book && (
               <LedgerScreen
@@ -202,7 +225,7 @@ export default function App() {
                 bookId={book.id}
                 currency={book.currency}
                 entries={entries}
-                onOpenEntry={(id) => setEditor({ entryId: id })}
+                onOpenEntry={openEntry}
               />
             )}
             {screen === 'ledger' && !book && <MissingBook onSettings={() => setScreen('settings')} />}
@@ -280,6 +303,9 @@ export default function App() {
 
       {editor && book && (
         <EntryEditor
+          key={editor.entryId ?? 'new'}
+          entries={localEntries}
+          onOpen={(id) => setEditor({ entryId: id })}
           book={book}
           tags={tags}
           usage={usage}
@@ -358,30 +384,42 @@ function NavButton({
 }
 
 function EntryEditor({
+  entries,
+  onOpen,
   book,
   tags,
   usage,
   entryId,
   onClose,
 }: {
+  entries: Entry[]
+  onOpen: (id: string) => void
   book: NonNullable<ReturnType<typeof useBook>>
   tags: ReturnType<typeof useTags>
   usage: Record<string, number>
   entryId?: string
   onClose: () => void
 }) {
-  const entry = useEntry(entryId)
-  const { t } = useI18n()
+  const entry = entries.find((row) => row.id === entryId)
   useEffect(() => {
-    if (entryId && entry === null) onClose()
+    if (entryId && !entry) onClose()
   }, [entryId, entry, onClose])
-  if (entry === null) return null
-  if (entryId && !entry) {
+  if (entryId && !entry) return null
+  const data = { book, tags, usage, entries, onClose }
+  if (entry && isLinkedReturn(entry)) {
+    const original = entries.find((row) => row.id === entry.originalEntryId && row.type === 'expense')
     return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-overlay text-sm text-muted">
-        {t.common.loading}
-      </div>
+      <ReturnSheet
+        tags={tags}
+        entries={entries}
+        original={original}
+        receipt={entry}
+        kind={entry.returnKind}
+        onViewOriginal={original ? () => onOpen(original.id) : undefined}
+        onClose={onClose}
+      />
     )
   }
-  return <EntrySheet book={book} tags={tags} usage={usage} entry={entry} onClose={onClose} />
+  if (entry?.type === 'expense') return <ExpenseDetails {...data} entry={entry} />
+  return <EntrySheet {...data} entry={entry} />
 }

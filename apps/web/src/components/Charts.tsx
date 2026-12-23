@@ -19,16 +19,10 @@ function formatChartYuan(cents: number): string {
   return formatYuan(cents, { sign: cents < 0 ? 'auto' : 'never' })
 }
 
-export function BarChart({
-  points,
-  color,
-}: {
-  points: SeriesPoint[]
-  color: string
-}) {
+export function BarChart({ points, color }: { points: SeriesPoint[]; color: string }) {
   const max = Math.max(0, ...points.map((point) => point.cents))
   const { index: scrubIndex, ref, pointerProps } = useChartScrub(points.length)
-  const hover = scrubIndex !== null ? points[scrubIndex] ?? null : null
+  const hover = scrubIndex !== null ? (points[scrubIndex] ?? null) : null
   const shown = hover ?? tallest(points)
 
   return (
@@ -49,7 +43,9 @@ export function BarChart({
               className="pointer-events-none relative flex h-full min-w-0 flex-1 items-end"
             >
               {active && (hover !== null || point.cents > 0) ? (
-                <span className={`absolute bottom-full z-10 mb-1 whitespace-nowrap text-[11px] tabular-nums text-muted ${amountAnchor(((index + 0.5) / points.length) * 100)}`}>
+                <span
+                  className={`absolute bottom-full z-10 mb-1 whitespace-nowrap text-[11px] tabular-nums text-muted ${amountAnchor(((index + 0.5) / points.length) * 100)}`}
+                >
                   {formatYuan(point.cents, { sign: 'never' })}
                 </span>
               ) : null}
@@ -77,8 +73,7 @@ export function LineChart({ points, color }: { points: SeriesPoint[]; color: str
     return <p className="py-10 text-center text-sm text-muted">{t.stats.noData}</p>
   }
 
-  const hover =
-    scrubIndex !== null && scrubIndex < points.length ? scrubIndex : null
+  const hover = scrubIndex !== null && scrubIndex < points.length ? scrubIndex : null
   const values = points.map((point) => point.cents)
   const lo = Math.min(...values)
   const hi = Math.max(...values)
@@ -109,21 +104,24 @@ export function LineChart({ points, color }: { points: SeriesPoint[]; color: str
     if (coords[i].point.cents > coords[high].point.cents) high = i
     if (coords[i].point.cents < coords[low].point.cents) low = i
   }
+  if (values[end] === hi) high = end
+  if (values[end] === lo) low = end
   const marked = new Map<number, { dash: boolean; amount: boolean }>()
-  marked.set(end, { dash: high === end || low === end, amount: true })
-  marked.set(high, { dash: true, amount: true })
-  marked.set(low, { dash: true, amount: true })
-  if (hover !== null) {
-    marked.set(hover, { dash: true, amount: true })
+  // Prefer the selected amount, then the closing balance if labels would overlap.
+  for (const index of [hover, end, high, low]) {
+    if (index === null || marked.has(index)) continue
+    const overlap = [...marked.entries()].some(
+      ([other, flags]) =>
+        flags.amount &&
+        Math.abs(coords[index].y - coords[other].y) < 18 &&
+        Math.abs(coords[index].x - coords[other].x) < 95,
+    )
+    marked.set(index, { dash: index === hover || index === high || index === low, amount: !overlap })
   }
 
   return (
     <div>
-      <div
-        ref={ref}
-        className={`relative h-36 overflow-visible ${CHART_TOUCH}`}
-        {...pointerProps}
-      >
+      <div ref={ref} className={`relative h-36 overflow-visible ${CHART_TOUCH}`} {...pointerProps}>
         <svg
           viewBox={`0 0 ${width} ${height}`}
           preserveAspectRatio="none"
@@ -165,9 +163,9 @@ export function LineChart({ points, color }: { points: SeriesPoint[]; color: str
       <AxisTicks
         points={points}
         highlightKeys={[
+          hover !== null ? coords[hover].point.key : '',
           coords[high].point.key,
           coords[low].point.key,
-          hover !== null ? coords[hover].point.key : '',
         ]}
       />
     </div>
@@ -204,7 +202,9 @@ function LineMark({
       <div className="absolute" style={{ left: `${x}%`, top: `${y}%` }}>
         <div className="-translate-x-1/2 -translate-y-1/2">
           {amount ? (
-            <div className={`absolute bottom-full mb-1.5 whitespace-nowrap text-[11px] tabular-nums text-muted ${amountAnchor(x)}`}>
+            <div
+              className={`absolute bottom-full mb-1.5 whitespace-nowrap text-[11px] tabular-nums text-muted ${amountAnchor(x)}`}
+            >
               {amount}
             </div>
           ) : null}
@@ -227,6 +227,12 @@ export function TagAmountList({
   remainderLabel: string
 }) {
   const { t } = useI18n()
+  // A standalone repayment can make one tag negative. A percentage of a
+  // near-zero or negative total would be misleading, so use a shared zero axis.
+  const amounts = [slice.remainderCents, ...slice.items.map((item) => item.cents)]
+  const signedScale = amounts.some((cents) => cents < 0 || cents > slice.total)
+    ? Math.max(...amounts.map(Math.abs))
+    : 0
   return (
     <div className="flex flex-col">
       {slice.items.map(({ tag, cents, count }) => (
@@ -237,6 +243,7 @@ export function TagAmountList({
           cents={cents}
           count={count}
           total={slice.total}
+          signedScale={signedScale}
           color={tag.color}
           onClick={() => onSelectTag(tag.id)}
         />
@@ -247,6 +254,7 @@ export function TagAmountList({
           cents={slice.remainderCents}
           count={slice.remainderCount}
           total={slice.total}
+          signedScale={signedScale}
           color="var(--color-chart-asset)"
           onClick={onUntagged}
         />
@@ -256,17 +264,26 @@ export function TagAmountList({
 }
 
 function CoverageRow({
-  label, title, cents, count, total, color, onClick,
+  label,
+  title,
+  cents,
+  count,
+  total,
+  signedScale,
+  color,
+  onClick,
 }: {
   label: ReactNode
   title?: string
   cents: number
   count: number
   total: number
+  signedScale: number
   color: string
   onClick?: () => void
 }) {
   const { locale } = useI18n()
+  const width = signedScale ? (Math.abs(cents) / signedScale) * 50 : total > 0 ? (cents / total) * 100 : 0
   const content = (
     <>
       <span className="flex w-full items-center justify-between gap-2">
@@ -277,18 +294,24 @@ function CoverageRow({
           </span>
         </span>
         <span className="flex shrink-0 items-baseline gap-1.5 tabular-nums">
-          <span className="text-sm">{formatYuan(cents)}</span>
-          <span className="w-12 text-right text-xs text-muted">{formatShare(cents, total)}</span>
+          <span className={cents < 0 ? 'text-sm text-reimbursement' : 'text-sm'}>{formatYuan(cents)}</span>
+          {!signedScale && total > 0 && (
+            <span className="w-12 text-right text-xs text-muted">{formatShare(cents, total)}</span>
+          )}
           {onClick && <ChevronRight size={13} className="self-center text-muted min-[520px]:hidden" />}
         </span>
       </span>
-      <span className="block h-1.5 w-full overflow-hidden rounded-full bg-hover">
+      <span className="relative block h-1.5 w-full overflow-hidden rounded-full bg-hover">
+        {signedScale > 0 && <span className="absolute inset-y-0 left-1/2 w-px bg-muted" />}
         <span
           className="amount-bar-fill block h-full rounded-full"
-          style={{
-            width: `${total > 0 ? (cents / total) * 100 : 0}%`,
-            '--bar-color': color,
-          } as CSSProperties}
+          style={
+            {
+              width: `${width}%`,
+              marginLeft: signedScale ? `${cents < 0 ? 50 - width : 50}%` : undefined,
+              '--bar-color': color,
+            } as CSSProperties
+          }
         />
       </span>
     </>
@@ -303,14 +326,12 @@ function CoverageRow({
   )
 }
 
-function AxisTicks({
-  points,
-  highlightKeys = [],
-}: {
-  points: SeriesPoint[]
-  highlightKeys?: string[]
-}) {
-  const extra = new Set(highlightKeys.filter(Boolean))
+function AxisTicks({ points, highlightKeys = [] }: { points: SeriesPoint[]; highlightKeys?: string[] }) {
+  const highlights: number[] = []
+  for (const key of highlightKeys) {
+    const index = points.findIndex((point) => point.key === key)
+    if (index >= 0 && !highlights.some((item) => Math.abs(item - index) < 2)) highlights.push(index)
+  }
   const tickEvery = points.length > 20 ? 5 : points.length > 12 ? 2 : 1
   const last = points.length - 1
   let lastRegular = 0
@@ -322,11 +343,10 @@ function AxisTicks({
   return (
     <div className="relative mt-1.5 flex h-4 gap-[2px] overflow-visible text-[11px] tabular-nums text-muted">
       {points.map((point, index) => {
+        const regular = index === 0 || (index + 1) % tickEvery === 0 || (index === last && showLast)
         const onTick =
-          index === 0 ||
-          (index + 1) % tickEvery === 0 ||
-          (index === last && showLast) ||
-          extra.has(point.key)
+          highlights.includes(index) ||
+          (regular && (tickEvery === 1 || !highlights.some((item) => Math.abs(item - index) === 1)))
         return (
           <span key={point.key} className="relative min-w-0 flex-1 overflow-visible">
             {onTick ? (

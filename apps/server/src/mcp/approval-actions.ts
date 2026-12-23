@@ -1,4 +1,4 @@
-import type { AssistantRequest, ReviewDescription, Tag } from '@autobill/shared'
+import { RETURN_KINDS, type AssistantRequest, type ReviewDescription, type Tag } from '@autobill/shared'
 import { z } from 'zod'
 import { timesOf } from './schedule.ts'
 import {
@@ -60,6 +60,8 @@ const action = z.discriminatedUnion('action', [
     id,
     ...patch,
     entryKind: z.enum(['regular', 'reimbursement']).optional(),
+    originalEntryId: id.optional().describe('Expense ID when linking or correcting a return.'),
+    returnKind: z.enum(RETURN_KINDS).optional(),
     remark: note.optional(),
     occurredAt: z.iso.datetime({ offset: true }).optional(),
   }),
@@ -130,16 +132,29 @@ function tagLabels(tags: Tag[]) {
   return { get, group, describe }
 }
 
+const paymentLabels = {
+  refund: { zh: '退款', en: 'Refund' },
+  aa: { zh: 'AA 回款', en: 'Split bill' },
+  reimbursement: { zh: '报销', en: 'Reimbursement' },
+}
+
+function money(currency: string, cents: number) {
+  return currency + ' ' + Math.floor(cents / 100) + '.' + String(cents % 100).padStart(2, '0')
+}
+
 function details(row: EntryView | SubscriptionView, labels: ReturnType<typeof tagLabels>): ReviewDescription {
-  const refund = 'entryKind' in row && row.entryKind === 'reimbursement'
-  const cents = row.amountCents
-  const amount = row.currency + ' ' + Math.floor(cents / 100) + '.' + String(cents % 100).padStart(2, '0')
+  const returned = 'entryKind' in row && row.entryKind === 'reimbursement'
+  const payment = returned
+    ? row.returnKind
+      ? paymentLabels[row.returnKind]
+      : { zh: '未关联回款', en: 'Unlinked return' }
+    : undefined
+  const amount = money(row.currency, row.amountCents)
   const common = ' ' + amount + (row.note ? ' · ' + quote(row.note) : '')
   const tags = labels.group(row.tagIds)
   return {
-    zh: (refund ? '垫付回款' : row.type === 'income' ? '收入' : '支出') + common + ' · 标签 ' + tags,
-    en:
-      (refund ? 'Reimbursement' : row.type === 'income' ? 'Income' : 'Expense') + common + ' · Tags ' + tags,
+    zh: (payment?.zh ?? (row.type === 'income' ? '收入' : '支出')) + common + ' · 标签 ' + tags,
+    en: (payment?.en ?? (row.type === 'income' ? 'Income' : 'Expense')) + common + ' · Tags ' + tags,
   }
 }
 
@@ -147,6 +162,23 @@ function entryText(row: EntryView, labels: ReturnType<typeof tagLabels>): Review
   if (row.type === 'transfer') throw new Error('Transfers cannot be changed by the assistant.')
   const text = details(row, labels)
   const when = ' · ' + row.occurredAt + ' · #' + row.id.slice(-6)
+  const purchase = row.originalEntry
+  if (purchase) {
+    const info = [
+      quote(purchase.note),
+      money(purchase.currency, purchase.amountCents),
+      purchase.occurredAt,
+      '#' + purchase.id.slice(-6),
+    ].join(' · ')
+    text.zh += ' · 原单 ' + info
+    text.en += ' · Original expense ' + info
+  }
+  if (row.returns?.length) {
+    const total = money(row.currency, row.returnedCents!)
+    const balance = money(row.currency, row.remainingCents!)
+    text.zh += ' · 已返还 ' + total + ' · 净支出 ' + balance
+    text.en += ' · Returned ' + total + ' · Net spending ' + balance
+  }
   return {
     zh: text.zh + (row.remark ? ' · 备注 ' + quote(row.remark) : '') + when,
     en: text.en + (row.remark ? ' · Remark ' + quote(row.remark) : '') + when,
@@ -203,13 +235,15 @@ function applyAction(agent: Agent, change: Action, resumed: Set<string>): Item {
   switch (change.action) {
     case 'delete_entry':
     case 'update_entry': {
-      impact.entries = 1
-      const before = entryText(getEntry(agent, change.id), labels)
+      const current = getEntry(agent, change.id)
+      impact.entries = 1 + (current.returns?.length ?? 0) + Number(Boolean(current.originalEntry))
+      const before = entryText(current, labels)
       if (change.action === 'delete_entry') {
         deleteEntry(agent, change.id)
         return { action, before, after: null, impact }
       }
       const saved = updateEntry(agent, change.id, { ...change, applyLinkedTags: false })
+      if (saved.originalEntryId && saved.originalEntryId !== current.originalEntryId) impact.entries++
       return { action, before, after: entryText(saved, labels), impact }
     }
     case 'create_subscription': {
