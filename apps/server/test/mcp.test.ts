@@ -159,6 +159,7 @@ test('legacy categories are projected without rewriting history, and a tombstone
   assert.equal(listTags(agent).length, 3)
   assert.ok(listTags(agent).every((tag) => !('kind' in tag)))
   assert.throws(() => createEntry(agent, { tagNames: ['旅行'], amountCents: 42 }), /ambiguous/)
+  assert.throws(() => createTag(agent, { name: '旅行' }), /ambiguous/)
   assert.equal(ledgerVersion(), version)
 
   updateTag(agent, child, { name: '航班' })
@@ -198,12 +199,10 @@ test('legacy references follow merge chains across entries and schedules', () =>
   assert.deepEqual(listEntries(agent, { untagged: true })[0].tagIds, [])
 })
 
-test('MCP HTTP exposes shared tag tools and rejects retired fields before writing', async () => {
+function mcpClient() {
   const app = new Hono()
   mountMcp(app)
   const { token } = issueAssistant('test')
-  const version = ledgerVersion()
-  assert.equal((await app.request('/mcp', { method: 'POST' })).status, 401)
   async function rpc(method: string, params: Record<string, unknown> = {}) {
     const response = await app.request('/mcp', {
       method: 'POST',
@@ -219,14 +218,72 @@ test('MCP HTTP exposes shared tag tools and rejects retired fields before writin
       result: {
         tools: { name: string }[]
         content: { text: string }[]
+        structuredContent?: Record<string, unknown>
         isError?: boolean
       }
     }
     return result
   }
+  return { app, rpc }
+}
+
+test('MCP create_tag creates tags without entries and reuses existing tags unchanged', async () => {
+  const { rpc } = mcpClient()
+  const create = (args: Record<string, unknown>) => rpc('tools/call', { name: 'create_tag', arguments: args })
+  const food = await create({ name: '餐饮' })
+  assert.ok(!food.isError, food.content[0].text)
+  const foodId = JSON.parse(food.content[0].text).tag.id
+  const result = await create({ name: ' Coffee ', color: '#123456', icon: 'coffee', linkedTagIds: [foodId] })
+  assert.ok(!result.isError, result.content[0].text)
+  const { tag, created } = JSON.parse(result.content[0].text)
+  assert.equal(created, true)
+  assert.deepEqual(result.structuredContent, { tag, created })
+  assert.equal(tag.name, 'Coffee')
+  assert.equal(tag.color, '#123456')
+  assert.equal(tag.icon, 'coffee')
+  assert.deepEqual(tag.linkedTagIds, [foodId])
+  const listed = await rpc('tools/call', { name: 'list_tags', arguments: { query: 'coffee' } })
+  assert.deepEqual(listed.structuredContent, { tags: [tag] })
+  const version = ledgerVersion()
+  const duplicate = await create({ name: 'COFFEE', color: '#ffffff', linkedTagIds: [] })
+  assert.deepEqual(duplicate.structuredContent, { tag, created: false })
+  assert.equal(ledgerVersion(), version)
+  assert.deepEqual(ledgerInfo(agent).counts, { tags: 2, entries: 0, subscriptions: 0 })
+})
+
+test('MCP create_tag rejects invalid or privileged fields and cannot restore an archived tag', async () => {
+  const { rpc } = mcpClient()
+  const tag = createTag(agent, { name: 'Coffee' })
+  updateTag(agent, tag.id, { archived: true })
+  const archivedVersion = ledgerVersion()
+  const archived = await rpc('tools/call', { name: 'create_tag', arguments: { name: 'coffee' } })
+  assert.equal(archived.isError, true)
+  assert.match(archived.content[0].text, /archived/i)
+  for (const args of [
+    { name: '   ' },
+    { name: 'Tea', color: 'invalid' },
+    { name: 'Tea', linkedTagIds: ['missing'] },
+    { name: 'Tea', kind: 'expense' },
+    { name: 'Tea', id: tag.id },
+    { name: 'Tea', archived: true },
+    { name: 'Tea', linkedTagIds: [tag.id] },
+  ]) {
+    const result = await rpc('tools/call', { name: 'create_tag', arguments: args })
+    assert.equal(result.isError, true, JSON.stringify(args))
+  }
+  assert.equal(ledgerVersion(), archivedVersion)
+  assert.equal(listTags(agent, 'Coffee', true)[0].archived, true)
+})
+
+test('MCP HTTP exposes shared tag tools and rejects retired fields before writing', async () => {
+  const { app, rpc } = mcpClient()
+  const version = ledgerVersion()
+  assert.equal((await app.request('/mcp', { method: 'POST' })).status, 401)
   const { tools } = await rpc('tools/list')
   const names = tools.map((tool) => tool.name)
-  assert.ok(names.includes('propose_changes') && !names.includes('merge_tag'))
+  assert.ok(names.includes('propose_changes'))
+  assert.ok(names.includes('create_tag'), 'missing create_tag tool')
+  for (const name of ['update_tag', 'merge_tag', 'delete_tag']) assert.ok(!names.includes(name))
   assert.doesNotMatch(JSON.stringify(tools), /categor(y|ies)/)
   const invalid = await rpc('tools/call', {
     name: 'record_transaction', arguments: { requestId:'old', note:'旅行', type: 'expense', amountCents: 123, categoryId: 'obsolete' },

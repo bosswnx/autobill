@@ -157,11 +157,14 @@ GROUP BY b.id;
 | --- | --- | --- |
 | 查账 | `ledger_info`、`list_tags`、`list_entries`、`get_entry`、`list_subscriptions`、`ledger_stats` | 读取当前账本。查询归档标签可传 `includeArchived: true` |
 | 预览 | `suggest_tags` | 根据已有标签、同类历史记录和常见消费规则推荐，列出可能新建的标签 |
+| 新建标签 | `create_tag` | 直接创建一个共用标签，无需审批，不产生流水 |
 | 记账 | `record_transaction` | 每次记一笔已发生的支出或普通收入，可同时创建和关联标签 |
 | 查找原单 | `find_return_candidates` | 只读搜索仍有可返还金额的支出，给出可能的原单及判断依据 |
 | 记返还 | `record_return` | 对已确认的原支出记录一笔实际到账的退款、AA 回款或报销，继承原标签 |
 | 即时纠错 | `correct_recent_entry` | 同一凭证最近记的收支或返还可在 10 分钟内更正一次金额、详细信息或备注。须使用原 `requestId`，且该笔尚未被改动 |
 | 申请变更 | `propose_changes`、`get_change_request` | 先提交具体操作和理由，再用申请 ID 查询状态。助理无法自行批准 |
+
+单独建标签时，向 `create_tag` 传入 `{"name":"旅行"}` 即可。可选字段有 `color`、`icon` 和 `linkedTagIds`。返回的 `tag.id` 可用于记账。`created: false` 表示已存在同名标签，原来的名称、样式和关联保持不变。已归档的同名标签需要先恢复，多个同名标签请用 `list_tags` 核对 ID。
 
 在 **设置 → AI 生活助理** 查看待确认申请，逐项核对变更前后内容，以及涉及的流水、订阅和标签数量。「同意并执行」会一次提交整批操作。拒绝或过期的申请不会入账。每份申请最多 20 项，24 小时有效。提交后如账本有新变更，原申请即失效，需重新核对并提交。重复审批不会再次执行。
 

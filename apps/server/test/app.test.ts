@@ -87,6 +87,17 @@ test('one live ledger for password sessions and MCP, with independent authentica
     },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
   })
+  const tagResponse = await mcp('create_tag', { name: '旅行' })
+  const { result: tagResult } = await tagResponse.json() as {
+    result: { structuredContent: { tag: { id: string } } }
+  }
+  const afterTag = await read(second)
+  assert.ok(afterTag.version > original.version)
+  assert.deepEqual(afterTag.tags.map((t) => t.id), [tagResult.structuredContent.tag.id])
+  assert.deepEqual(afterTag.entries, [])
+  assert.deepEqual(await (await request('assistant/pending', undefined, owner)).json(), {
+    count: 0, version: afterTag.version,
+  })
   for (let i = 0; i < 3; i++) {
     const res = await mcp('record_transaction', {
       type: 'expense', requestId: 'test-' + i, amountCents: 1500, note: 'Coffee',
@@ -96,7 +107,7 @@ test('one live ledger for password sessions and MCP, with independent authentica
   }
   const updated = await read(second)
   assert.equal(updated.entries.length, 3)
-  assert.ok(updated.version > original.version)
+  assert.ok(updated.version > afterTag.version)
   assert.deepEqual(await (await request('assistant/pending', undefined, owner)).json(), {
     count: 0, version: updated.version,
   })

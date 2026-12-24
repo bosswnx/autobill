@@ -157,11 +157,14 @@ GROUP BY b.id;
 | --- | --- | --- |
 | Read | `ledger_info`, `list_tags`, `list_entries`, `get_entry`, `list_subscriptions`, `ledger_stats` | Read the current book. Use `includeArchived: true` to list archived tags |
 | Preview | `suggest_tags` | Suggest tags from the book, similar purchases and built-in rules. Show which tags would be created |
+| Create a tag | `create_tag` | Add a shared tag directly without approval or a transaction |
 | Capture | `record_transaction` | Record one completed expense or ordinary income and optionally create and link tags |
 | Find a purchase | `find_return_candidates` | Search expenses with a positive remaining cost and inspect matching details |
 | Record a return | `record_return` | Record an actual refund, shared payment or reimbursement against a confirmed expense and inherit its tags |
 | Correct | `correct_recent_entry` | Correct the amount, note or remark of the latest unedited transaction or return captured by this credential, once within 10 minutes. Use the original `requestId` |
 | Request changes | `propose_changes`, `get_change_request` | Submit specific edits with a reason, then check the status by request ID. An assistant cannot approve its own request |
+
+To create a standalone tag, call `create_tag` with `{"name":"Travel"}`. Optionally supply `color`, `icon` and `linkedTagIds`. Use the returned `tag.id` for later entries. When `created` is false, the existing tag keeps its name, style and links. Archived matches require restoration. For ambiguous names, check the IDs with `list_tags`.
 
 Review pending requests under **Settings → AI assistant**. Verify each before/after description and the number of affected entries, subscriptions and tags. **Approve and apply** commits the entire batch together. Rejected and expired requests leave the ledger unchanged. Each request supports up to 20 actions and expires in 24 hours. A change to the book invalidates pending previews. Refresh the data and submit a new request. The same request cannot be applied twice.
 

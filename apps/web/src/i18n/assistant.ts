@@ -4,7 +4,7 @@ export const assistantText = {
     connect: '添加助理',
     name: '助理名称',
     example: '例如我的生活助理',
-    hint: '助理可以查账、记账、创建标签，并可在 10 分钟内对自己刚记的最后一笔更正一次。整理标签、改动历史流水或订阅，需要你在这里确认。',
+    hint: '助理可以查账、记账、单独新建标签，并可在 10 分钟内对自己刚记的最后一笔更正一次。修改、合并或删除已有标签，以及改动历史流水或订阅，需要你在这里确认。',
     permissions: '此令牌可读取整本账和存款。只把令牌交给可信的助理，切勿分享登录密码。',
     endpoint: 'MCP 地址',
     token: '助理令牌',
@@ -58,7 +58,7 @@ export const assistantText = {
     connect: 'Add assistant',
     name: 'Assistant name',
     example: 'My assistant',
-    hint: 'Your assistant can read the ledger, record transactions, create tags and correct its last entry once within 10 minutes. Tag management, historical edits and subscription changes require your approval here.',
+    hint: 'Your assistant can read the ledger, record transactions, create standalone tags and correct its last entry once within 10 minutes. Editing, merging or deleting tags, changing past entries and managing subscriptions require your approval here.',
     permissions:
       'This token can read the entire ledger and your savings. Share it only with a trusted assistant. Keep your password private.',
     endpoint: 'MCP endpoint',

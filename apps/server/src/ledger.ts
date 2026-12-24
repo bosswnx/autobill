@@ -10,16 +10,11 @@ import {
 import { ledgerVersion, withTxn } from './db.ts'
 import { fireDueSubscriptions } from './fireSubscriptions.ts'
 import * as store from './mcp/store.ts'
+import { tagInput } from './tag-schema.ts'
 
 const owner: store.Agent = { deviceKey: 'web' }
 const id = z.string().min(1).max(512)
 const ids = z.array(id)
-const tag = z.strictObject({
-  name: z.string().trim().min(1).max(256),
-  color: z.string().regex(/^#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i).optional(),
-  icon: z.string().max(256).nullable().optional(),
-  linkedTagIds: ids.optional(),
-})
 const common = {
   type: z.enum(['expense', 'income']),
   amountCents: z.int().nonnegative(),
@@ -62,11 +57,11 @@ const subscription = z.strictObject({
 // The browser sends only the fields its editors own. The server supplies IDs,
 // the book, timestamps, revisions, and the relationship between return rows.
 const operation = z.discriminatedUnion('action', [
-  z.strictObject({ action: z.literal('createTag'), input: tag }),
+  z.strictObject({ action: z.literal('createTag'), input: tagInput }),
   z.strictObject({
     action: z.literal('updateTag'),
     id,
-    input: tag.extend({ archived: z.boolean() }).partial(),
+    input: tagInput.extend({ archived: z.boolean() }).partial(),
   }),
   z.strictObject({ action: z.literal('deleteTag'), id }),
   z.strictObject({ action: z.literal('mergeTags'), id, input: z.strictObject({ targetId: id }) }),

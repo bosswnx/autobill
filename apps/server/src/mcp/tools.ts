@@ -1,6 +1,8 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { RETURN_KINDS } from '@autobill/shared'
 import { z } from 'zod'
+import { withTxn } from '../db.ts'
+import { tagInput } from '../tag-schema.ts'
 import { registerCaptureTools } from './capture.ts'
 import { candidateSchema, findReturnCandidates } from './return-candidates.ts'
 import { registerApprovalTools } from './approvals.ts'
@@ -8,6 +10,7 @@ import {
   type Agent,
   defaultPeriod,
   getEntry,
+  getOrCreateTag,
   isValidPeriod,
   ledgerInfo,
   listEntries,
@@ -90,6 +93,20 @@ export function registerTools(server: McpServer, agent: Agent): void {
       }),
     },
     async (args) => ok({ tags: listTags(agent, args.query, args.includeArchived) }),
+  )
+
+  server.registerTool(
+    'create_tag',
+    {
+      title: 'Create a shared tag',
+      description:
+        'Create one tag without recording a transaction. Returns { tag, created }. ' +
+        'A case-insensitive match returns the existing active tag unchanged with created=false. ' +
+        'Use propose_changes for edits, restoration, merges and deletion.',
+      inputSchema: tagInput,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (input) => ok(withTxn(() => getOrCreateTag(agent, input))),
   )
 
   server.registerTool(

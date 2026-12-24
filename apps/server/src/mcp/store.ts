@@ -27,6 +27,7 @@ import {
   validateEntryChange,
 } from '@autobill/shared'
 import { getEntityRow, listEntityRows, putEntity, readBook, withTxn } from '../db.ts'
+import type { TagInput } from '../tag-schema.ts'
 import { dateBounds, isoFrom } from './dates.ts'
 export { isoFrom } from './dates.ts'
 import {
@@ -339,13 +340,10 @@ function write<T extends LedgerRecord>(entity: EntityType, body: T): T {
   return payload
 }
 
-type TagPatch = {
-  name?: string
-  color?: string
-  icon?: string | null
-  linkedTagIds?: string[]
-  archived?: boolean
-}
+type TagPatch = Partial<TagInput> & { archived?: boolean }
+
+const archivedTagError =
+  'Tag is archived. Use list_tags with includeArchived and propose_changes with update_tag to restore it.'
 
 function checkedLinks(tags: Tag[], links: string[], current?: Tag): string[] {
   const ids = [...new Set(links)]
@@ -364,14 +362,18 @@ function namedTag(tags: Tag[], name: string): Tag | undefined {
   return matches[0]
 }
 
-export function createTag(agent: Agent, input: Omit<TagPatch, 'archived'> & { name: string }): TagView {
+export function createTag(agent: Agent, input: TagInput): TagView {
+  return getOrCreateTag(agent, input).tag
+}
+
+export function getOrCreateTag(agent: Agent, input: TagInput): { tag: TagView; created: boolean } {
   const book = getBook(agent)
   const name = input.name.trim()
   if (!name) throw new Error('tag name is required')
   const { tags, entries } = ledger(agent)
   const existing = namedTag(tags, name)
-  if (existing?.archived) throw new Error(`tag "${name}" is archived. Restore it with update_tag.`)
-  if (existing) return tagView(existing, tagUsage(entries))
+  if (existing?.archived) throw new Error(archivedTagError)
+  if (existing) return { tag: tagView(existing, tagUsage(entries)), created: false }
 
   const used = new Set(tags.map((tag) => tag.color))
   const color =
@@ -389,7 +391,7 @@ export function createTag(agent: Agent, input: Omit<TagPatch, 'archived'> & { na
     updatedAt: now,
     deletedAt: null,
   }
-  return tagView(write('tag', tag), tagUsage(entries))
+  return { tag: tagView(write('tag', tag), tagUsage(entries)), created: true }
 }
 
 export function updateTag(agent: Agent, id: string, patch: TagPatch): TagView {
@@ -742,7 +744,7 @@ function resolveTags(
   const ids = new Set<string>()
   function add(tag: Tag) {
     if (tag.archived && !current.includes(tag.id)) {
-      throw new Error(`tag "${tag.name}" is archived. Restore it with update_tag.`)
+      throw new Error(archivedTagError)
     }
     ids.add(tag.id)
   }
