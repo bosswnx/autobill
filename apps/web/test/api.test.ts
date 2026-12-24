@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { ReturnError } from '@autobill/shared'
-import { ApiError, getSession, logout, refreshLedger } from '../src/api'
+import { ApiError, changePassword, getSession, logout, refreshLedger } from '../src/api'
 import { createTag, deleteEntry } from '../src/mutations'
 
 function snapshot(version: number) {
@@ -63,5 +63,32 @@ test('an expired session clears the in-memory ledger', async (t) => {
   assert.equal(getSession().status, 'ready')
   await assert.rejects(refreshLedger(), ApiError)
   assert.equal(getSession().status, 'login')
+  assert.equal(getSession().ledger, undefined)
+})
+
+test('password errors keep the ledger open, success clears it and asks for a new login', async (t) => {
+  const responses = [
+    Response.json(snapshot(1)),
+    Response.json({ error: 'incorrect_current_password' }, { status: 403 }),
+    Response.json({ ok: true }),
+  ]
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      assert.equal(url, '/v1/password')
+      assert.equal(init.credentials, 'same-origin')
+      assert.deepEqual(Object.keys(JSON.parse(String(init.body))).sort(), ['currentPassword', 'newPassword'])
+    }
+    return responses.shift()
+  })
+  await refreshLedger()
+  await assert.rejects(
+    changePassword('wrong', 'new password'),
+    (err) => err instanceof ApiError && err.code === 'incorrect_current_password',
+  )
+  assert.equal(getSession().status, 'ready')
+  assert.ok(getSession().ledger)
+  await changePassword('old password', 'new password')
+  assert.equal(getSession().status, 'login')
+  assert.equal(getSession().passwordChanged, true)
   assert.equal(getSession().ledger, undefined)
 })

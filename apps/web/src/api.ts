@@ -15,6 +15,9 @@ export function describeError(error: unknown): string {
   if (error instanceof ReturnError) return t.returns.errors[error.code]
   const codes: Record<string, keyof typeof t.api> = {
     invalid_password: 'invalidPassword',
+    incorrect_current_password: 'incorrectCurrentPassword',
+    weak_password: 'weakPassword',
+    same_password: 'samePassword',
     unauthorized: 'unauthorized',
     rate_limited: 'rateLimited',
     network: 'network',
@@ -29,6 +32,7 @@ type Session = {
   status: 'loading' | 'login' | 'ready' | 'failed'
   error: string | null
   pending: number
+  passwordChanged?: boolean
   ledger?: LedgerSnapshot
 }
 
@@ -56,9 +60,9 @@ export function useSession() {
   return useSyncExternalStore(subscribe, getSession)
 }
 
-function clearSession() {
+function clearSession(passwordChanged = false) {
   generation++
-  publish(signedOut)
+  publish(passwordChanged ? { ...signedOut, passwordChanged: true } : signedOut)
 }
 
 async function request<T>(path: string, body?: unknown): Promise<T> {
@@ -100,7 +104,7 @@ async function load<T>(body?: unknown): Promise<T> {
     const { result, ...ledger } = await request<LedgerSnapshot & { result: T }>('ledger', body)
     const previous = state.ledger?.version ?? -1
     if (started === generation && (ledger.version > previous || (state.error && ledger.version === previous))) {
-      publish({ ...state, status: 'ready', error: null, ledger })
+      publish({ status: 'ready', pending: state.pending, error: null, ledger })
     }
     return result
   } catch (error) {
@@ -129,6 +133,12 @@ export async function logout() {
   await request('logout', {})
   clearSession()
   channel?.postMessage('logout')
+}
+
+export async function changePassword(currentPassword: string, newPassword: string) {
+  await request('password', { currentPassword, newPassword })
+  clearSession(true)
+  channel?.postMessage('password-changed')
 }
 
 let firing = false
@@ -170,6 +180,7 @@ export function startSession() {
     channel = new BroadcastChannel('autobill.session')
     channel.onmessage = ({ data }) => {
       if (data === 'logout') clearSession()
+      if (data === 'password-changed') clearSession(true)
     }
   }
   void openLedger().catch(() => {

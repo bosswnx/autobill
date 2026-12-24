@@ -282,6 +282,9 @@ export const en: typeof zh = {
 
   api: {
     invalidPassword: 'Incorrect password. Please try again.',
+    incorrectCurrentPassword: 'Your current password is incorrect. Please try again.',
+    weakPassword: 'Use at least 8 characters, including at least one non-space character.',
+    samePassword: 'Choose a password different from your current one.',
     unauthorized: 'Your session expired. Sign in again.',
     rateLimited: 'Too many attempts. Try again later.',
     network: 'Could not reach the server. Check your connection and try again.',
@@ -293,10 +296,22 @@ export const en: typeof zh = {
   login: {
     title: 'Sign in',
     password: 'Password',
-    show: 'Show password',
-    hide: 'Hide password',
+    show: (field: string) => `Show ${field.toLowerCase()}`,
+    hide: (field: string) => `Hide ${field.toLowerCase()}`,
     enter: 'Open ledger',
     verifying: 'Verifying…',
+  },
+
+  changePassword: {
+    title: 'Change password',
+    notice: 'You’ll need to sign in again on all devices. AI assistants will keep their access.',
+    currentPassword: 'Current password',
+    newPassword: 'New password',
+    confirmPassword: 'Confirm new password',
+    hint: 'At least 8 characters',
+    mismatch: 'The new passwords don’t match.',
+    submit: 'Save new password',
+    success: 'Password changed. Sign in with your new password.',
   },
 
   pickers: {

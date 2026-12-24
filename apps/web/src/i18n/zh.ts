@@ -259,6 +259,9 @@ export const zh = {
 
   api: {
     invalidPassword: '密码不正确，请重新输入。',
+    incorrectCurrentPassword: '当前密码不正确，请重新输入。',
+    weakPassword: '新密码至少需要 8 个字符，且不能全是空格。',
+    samePassword: '新密码不能与当前密码相同。',
     unauthorized: '登录已过期，请重新登录。',
     rateLimited: '尝试次数过多，请稍后再试。',
     network: '无法连接服务器，请检查网络后重试。',
@@ -270,10 +273,22 @@ export const zh = {
   login: {
     title: '登录',
     password: '密码',
-    show: '显示密码',
-    hide: '隐藏密码',
+    show: (field: string) => `显示${field}`,
+    hide: (field: string) => `隐藏${field}`,
     enter: '进入账本',
     verifying: '验证中…',
+  },
+
+  changePassword: {
+    title: '修改密码',
+    notice: '修改后，所有设备都需要重新登录轻记账。AI 助理的授权不受影响。',
+    currentPassword: '当前密码',
+    newPassword: '新密码',
+    confirmPassword: '确认新密码',
+    hint: '至少 8 个字符',
+    mismatch: '两次输入的新密码不一致。',
+    submit: '保存新密码',
+    success: '密码已修改，请使用新密码登录。',
   },
 
   pickers: {

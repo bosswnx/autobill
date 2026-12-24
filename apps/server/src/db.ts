@@ -39,6 +39,12 @@ BEGIN
   UPDATE ledger SET version = version + 1;
 END;
 
+CREATE TABLE IF NOT EXISTS web_password (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  salt TEXT NOT NULL CHECK (length(salt) = 32),
+  digest TEXT NOT NULL CHECK (length(digest) = 128)
+);
+
 CREATE TABLE IF NOT EXISTS assistant_tokens (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,

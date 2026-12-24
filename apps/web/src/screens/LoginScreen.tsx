@@ -1,12 +1,13 @@
-import { Eye, EyeOff } from 'lucide-react'
 import { useState, type SubmitEvent } from 'react'
-import { describeError, login } from '../api'
+import { describeError, login, useSession } from '../api'
 import { BrandMark } from '../components/BrandMark'
 import { LanguageSwitch } from '../components/LanguageSwitch'
+import { PasswordField } from '../components/PasswordField'
 import { useI18n } from '../i18n'
 
 export function LoginScreen() {
   const { t } = useI18n()
+  const { passwordChanged } = useSession()
   const [shown, setShown] = useState(false)
   const [error, setError] = useState<unknown>(null)
   const [busy, setBusy] = useState(false)
@@ -36,42 +37,26 @@ export function LoginScreen() {
           {t.appName}
         </div>
         <h1 className="text-[40px] leading-none font-bold tracking-[-0.03em]">{t.login.title}</h1>
-        <form className="mt-8 flex flex-col gap-4" method="post" onSubmit={submit}>
-          <div>
-            <label htmlFor="password" className="text-sm font-medium text-muted">
-              {t.login.password}
-            </label>
-            <div className="relative mt-1.5">
-              <input
-                id="password"
-                name="password"
-                type={shown ? 'text' : 'password'}
-                onChange={() => setError(null)}
-                autoComplete="current-password"
-                autoCapitalize="none"
-                autoCorrect="off"
-                spellCheck={false}
-                required
-                disabled={busy}
-                aria-describedby={error != null ? 'login-error' : undefined}
-                className="min-h-11 w-full rounded-md border border-line-strong bg-page py-2 pl-3 pr-12 hover:bg-hover focus:border-accent"
-              />
-              <button
-                type="button"
-                aria-label={shown ? t.login.hide : t.login.show}
-                disabled={busy}
-                className="absolute inset-y-0 right-0 grid w-11 place-items-center rounded-md text-muted hover:text-ink"
-                onClick={() => setShown(!shown)}
-              >
-                {shown ? <EyeOff size={17} /> : <Eye size={17} />}
-              </button>
-            </div>
-          </div>
-          {error != null && (
-            <p id="login-error" role="alert" className="text-sm text-expense">
-              {describeError(error)}
-            </p>
-          )}
+        {passwordChanged && (
+          <p role="status" className="mt-4 text-sm text-income">
+            {t.changePassword.success}
+          </p>
+        )}
+        <form
+          className="mt-8 flex flex-col gap-4"
+          method="post"
+          onChange={() => setError(null)}
+          onSubmit={submit}
+        >
+          <PasswordField
+            name="password"
+            label={t.login.password}
+            autoComplete="current-password"
+            shown={shown}
+            onToggle={() => setShown(!shown)}
+            disabled={busy}
+            error={error != null ? describeError(error) : undefined}
+          />
           <button
             type="submit"
             disabled={busy}

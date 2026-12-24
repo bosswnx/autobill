@@ -1,4 +1,4 @@
-import { LogOut } from 'lucide-react'
+import { KeyRound, LogOut } from 'lucide-react'
 import { useState } from 'react'
 import { describeError, logout } from '../api'
 import { LanguageSwitch } from '../components/LanguageSwitch'
@@ -7,11 +7,16 @@ import { ThemeSwitch } from '../components/ThemeSwitch'
 import { useBook, useSavingsInfo } from '../hooks/useLedger'
 import { useI18n } from '../i18n'
 import { AssistantPanel } from './AssistantPanel'
+import { ChangePasswordDialog } from './ChangePasswordDialog'
+
+const action =
+  'inline-flex min-h-10 items-center gap-2 rounded-md bg-field px-3 py-2 text-sm hover:bg-field-hover disabled:opacity-50'
 
 export function SettingsScreen({ pending }: { pending: number }) {
   const { t } = useI18n()
   const book = useBook()
   const { savings, excludedCurrencyCount } = useSavingsInfo(book)
+  const [changingPassword, setChangingPassword] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
@@ -33,21 +38,23 @@ export function SettingsScreen({ pending }: { pending: number }) {
         <h1 className="shrink-0 whitespace-nowrap text-[40px] leading-none font-bold tracking-[-0.03em]">
           {t.settings.title}
         </h1>
-        <button
-          type="button"
-          className="inline-flex min-h-10 items-center gap-2 rounded-md bg-field px-3 py-2 text-sm hover:bg-field-hover disabled:opacity-50"
-          disabled={busy}
-          onClick={() => void signOut()}
-        >
-          <LogOut size={16} />
-          {busy ? t.settings.signingOut : t.settings.signOut}
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button type="button" className={action} disabled={busy} onClick={() => setChangingPassword(true)}>
+            <KeyRound size={16} />
+            {t.changePassword.title}
+          </button>
+          <button type="button" className={action} disabled={busy} onClick={() => void signOut()}>
+            <LogOut size={16} />
+            {busy ? t.settings.signingOut : t.settings.signOut}
+          </button>
+        </div>
         {error && (
           <p role="alert" className="w-full text-sm text-expense">
             {error}
           </p>
         )}
       </header>
+      {changingPassword && <ChangePasswordDialog onClose={() => setChangingPassword(false)} />}
       <AssistantPanel pending={pending} />
       <section className="flex flex-col gap-4">
         <h2 className="text-sm font-medium text-muted">{t.settings.language}</h2>

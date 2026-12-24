@@ -68,7 +68,13 @@ cp -n apps/server/.env.example .env
 npm run serve
 ```
 
-打开 [轻记账](http://127.0.0.1:8787/)，输入密码即可进入。新数据库会自动创建一本空的「日常」账本。网页通过 HttpOnly 会话 Cookie 保持登录，最长 12 小时。点 **设置 → 退出登录** 可提前结束当前会话。修改密码后需要重启服务才能生效。每次重启都会结束所有网页登录会话，助理令牌仍可单独管理。
+打开 [轻记账](http://127.0.0.1:8787/)，输入密码即可进入。新数据库会自动创建一本空的「日常」账本。网页通过 HttpOnly 会话 Cookie 保持登录，最长 12 小时。点 **设置 → 退出登录** 可提前结束当前会话。
+
+### 修改密码
+
+在 **设置 → 修改密码** 中输入当前密码，再输入两次新密码，点「保存新密码」。新密码至少 8 个字符，不能全是空格或与当前密码相同。修改后立即生效，所有设备上的网页都需要重新登录。账本和 AI 助理令牌保持不变。
+
+首次改密前，登录使用 `AUTOBILL_PASSWORD`。之后服务端只验证 SQLite 中保存的加盐 scrypt 哈希，重启或重新部署时请保留数据目录。新密码不会写回 `.env` 或本机文件，请在密码管理器中更新。修改 `.env` 里的初始密码不会覆盖网页设置的密码。
 
 ### 开发与检查
 
@@ -103,7 +109,7 @@ Node.js 服务和 Compose 都会读取仓库根目录的 `.env`，可参考[配�
 
 | 变量 | 作用 |
 | --- | --- |
-| `AUTOBILL_PASSWORD` | 必填。网页登录密码 |
+| `AUTOBILL_PASSWORD` | 启动时必填。首次在网页改密前使用的初始密码 |
 | `AUTOBILL_IMPORT_BOOK_ID` | 首次升级时指定要导入的旧账本 ID。存在多本有效旧账时必填 |
 | `AUTOBILL_DATA` | SQLite 数据目录。直接运行默认使用 `apps/server/data`，Compose 固定使用容器的 `/data` |
 | `AUTOBILL_WEB` | 可选的网页构建目录，默认使用 `apps/web/dist` |
@@ -255,6 +261,7 @@ GROUP BY b.id;
 | --- | --- |
 | `GET /healthz` | 检查服务和网页状态 |
 | `POST /v1/login`、`POST /v1/logout` | 验证密码并创建网页会话，或退出当前会话 |
+| `POST /v1/password` | 使用已登录的网页会话和当前密码修改密码，成功后结束所有网页会话 |
 | `GET /v1/ledger`、`POST /v1/ledger` | 读取当前账本，或提交一次操作并返回更新后的账本 |
 | `GET /v1/assistant/devices`、`POST /v1/assistant/devices` | 网页查看、添加助理 |
 | `POST /v1/assistant/devices/:id/revoke` | 撤销指定助理 |

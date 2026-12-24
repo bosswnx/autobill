@@ -68,7 +68,13 @@ Set `AUTOBILL_PASSWORD` in the root `.env` file or through the process environme
 npm run serve
 ```
 
-Open [AutoBill](http://127.0.0.1:8787/) and enter the password. A new database starts with an empty ledger named 日常. An HttpOnly session cookie keeps the browser signed in for up to 12 hours. Select **Settings → Sign out** to end the current session. Restart the service to apply a password change. Every restart ends all Web sessions. Assistant tokens are managed separately.
+Open [AutoBill](http://127.0.0.1:8787/) and enter the password. A new database starts with an empty ledger named 日常. An HttpOnly session cookie keeps the browser signed in for up to 12 hours. Select **Settings → Sign out** to end the current session.
+
+### Change your password
+
+Open **Settings → Change password**, enter your current password, enter the new password twice and select **Save new password**. Use at least 8 characters, including a non-space character, and choose a different password. The change takes effect immediately and signs out all Web sessions. Your ledger and AI assistant tokens stay intact.
+
+The first login password comes from `AUTOBILL_PASSWORD`. After you change it in Settings, the server checks only a salted scrypt hash stored in SQLite. Keep the data directory when restarting or redeploying. The initial password in `.env` can no longer override the saved password. Update your password manager separately. AutoBill leaves `.env` and local files unchanged.
 
 ### Development and checks
 
@@ -103,7 +109,7 @@ The server and Compose both read `.env` in the repository root. See the [sample 
 
 | Variable | Meaning |
 | --- | --- |
-| `AUTOBILL_PASSWORD` | Required password for the Web app |
+| `AUTOBILL_PASSWORD` | Required at startup. Supplies the initial password until the first change in Settings |
 | `AUTOBILL_IMPORT_BOOK_ID` | Legacy book ID for the first import. Required if multiple active books exist |
 | `AUTOBILL_DATA` | SQLite directory. Defaults to `apps/server/data` with Node. Compose uses `/data` in the container |
 | `AUTOBILL_WEB` | Optional Web build directory. Defaults to `apps/web/dist` |
@@ -255,6 +261,7 @@ The browser uses its local time zone for dates. MCP and subscriptions use the se
 | --- | --- |
 | `GET /healthz` | Check service and Web availability |
 | `POST /v1/login`, `POST /v1/logout` | Start a Web session with the password or end the current session |
+| `POST /v1/password` | Change the password with an active Web session and the current password. All Web sessions expire on success |
 | `GET /v1/ledger`, `POST /v1/ledger` | Read the ledger or apply an operation and return the updated ledger |
 | `GET /v1/assistant/devices`, `POST /v1/assistant/devices` | List or add assistants in the Web app |
 | `POST /v1/assistant/devices/:id/revoke` | Revoke a specific assistant |
